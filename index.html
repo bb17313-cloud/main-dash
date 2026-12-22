@@ -49,6 +49,7 @@
         .api-save-btn {
             background: #10b981; color: #fff; border: none; padding: 7px 14px;
             border-radius: 6px; font-size: 0.82rem; font-weight: bold; cursor: pointer;
+            transition: background 0.2s;
         }
         .api-status { font-size: 0.78rem; color: var(--text-muted); }
 
@@ -67,7 +68,7 @@
             display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;
         }
         .badge { padding: 4px 10px; border-radius: 6px; font-size: 0.82rem; background: rgba(14, 165, 233, 0.15); color: var(--accent); }
-        .live-pill { padding: 3px 9px; border-radius: 6px; font-size: 0.78rem; background: rgba(16, 185, 129, 0.2); color: #10b981; font-weight: bold; }
+        .live-pill { padding: 3px 9px; border-radius: 6px; font-size: 0.76rem; background: rgba(245, 158, 11, 0.2); color: #f59e0b; font-weight: bold; }
         .pat-bull { background: rgba(16, 185, 129, 0.2); color: var(--green); padding: 5px 12px; border-radius: 6px; font-size: 0.88rem; font-weight: bold; }
         .pat-bear { background: rgba(239, 68, 68, 0.2); color: var(--red); padding: 5px 12px; border-radius: 6px; font-size: 0.88rem; font-weight: bold; }
 
@@ -127,7 +128,7 @@
 <div class="container">
     <div class="search-card">
         <div class="search-row">
-            <input type="text" id="symbolInput" placeholder="اكتب أي رمز: أمريكي (DGNX, SMCI, GRRR) · سعودي (2222, 1120, TASI) · مؤشر (SPY, NDX) · سلعة (GOLD) · عملة (BTC)..." onkeydown="if(event.key==='Enter') runAnalysis()">
+            <input type="text" id="symbolInput" placeholder="اكتب أي رمز: أمريكي (NAMI, DGNX, SMCI) · سعودي (2222, 1120, TASI) · مؤشر (SPY, NDX) · سلعة (GOLD) · عملة (BTC)..." onkeydown="if(event.key==='Enter') runAnalysis()">
             <select id="marketSelect" style="max-width: 205px;">
                 <option value="AUTO">تحديد السوق تلقائياً ✨</option>
                 <option value="SA">🇸🇦 السوق السعودي (تداول)</option>
@@ -139,10 +140,9 @@
             <button class="action-btn" onclick="runAnalysis()">تحليل</button>
         </div>
 
-        <!-- مفاتيح البث اللحظي المباشر (Finnhub + Twelve Data) -->
         <div class="api-bar">
-            <input type="password" id="finnhubKeyInput" placeholder="مفتاح Finnhub API (للسعر الحي بالثانية)">
-            <input type="password" id="twelveKeyInput" placeholder="مفتاح Twelve Data API (لشموع 1m / 5m / 15m)">
+            <input type="password" id="finnhubKeyInput" placeholder="مفتاح Finnhub API">
+            <input type="password" id="twelveKeyInput" placeholder="مفتاح Twelve Data API (للبري ماركت و 1m)">
             <button class="api-save-btn" onclick="saveApiKeys()">حفظ المفاتيح</button>
             <span class="api-status" id="apiStatusText"></span>
         </div>
@@ -159,10 +159,9 @@
         <div class="patterns-bar" id="allPatternsBar" style="display: none;"></div>
         <div class="risk-panel" id="riskPanel" style="display: none;"></div>
 
-        <!-- شارت الزخم المباشر Live (1m / 5m / 15m + VWAP) -->
         <div class="live-box" id="liveBox" style="display: none;">
             <div class="live-header">
-                <span>⚡ شارت الزخم المباشر (Live + VWAP) · <span id="liveSymLabel" style="color:#0ea5e9;"></span></span>
+                <span>⚡ شارت الزخم المباشر (Live + Pre/Post + VWAP) · <span id="liveSymLabel" style="color:#0ea5e9;"></span></span>
                 <div class="tf-switch">
                     <button class="tf-btn active" data-tf="1" onclick="setLiveTf('1', this)">1m (دقيقة)</button>
                     <button class="tf-btn" data-tf="5" onclick="setLiveTf('5', this)">5m (5 دقائق)</button>
@@ -177,7 +176,7 @@
         <div class="mtf-grid" id="mtfGrid">
             <div class="mtf-box">
                 <div class="mtf-header">
-                    <span>⚡ شارت الدقيقة (1m) · العرض والطلب والوقف</span>
+                    <span>⚡ شارت الدقيقة (1m + Pre/Post) · العرض والطلب</span>
                     <div class="mtf-legend"><span style="color:#10b981;">■ طلب</span><span style="color:#ef4444;">■ عرض</span><span style="color:#f59e0b;">-- وقف</span></div>
                 </div>
                 <div id="chart-1m" class="mtf-chart-div"></div>
@@ -185,7 +184,7 @@
 
             <div class="mtf-box">
                 <div class="mtf-header">
-                    <span>🕒 شارت 15 دقيقة (15m) · العرض والطلب والوقف</span>
+                    <span>🕒 شارت 15 دقيقة (15m + Pre/Post) · العرض والطلب</span>
                     <div class="mtf-legend"><span style="color:#10b981;">■ طلب</span><span style="color:#ef4444;">■ عرض</span><span style="color:#f59e0b;">-- وقف</span></div>
                 </div>
                 <div id="chart-15m" class="mtf-chart-div"></div>
@@ -216,8 +215,8 @@
 </div>
 
 <script>
-const LIVE_TICK_MS = 5000;
-const CHART_REFRESH_MS = 45000;
+const LIVE_TICK_MS = 10000;
+const CHART_REFRESH_MS = 120000;
 
 function getApiKeys() {
     return {
@@ -232,9 +231,11 @@ function loadApiKeysUI() {
     document.getElementById('twelveKeyInput').value = k.twelve;
     const status = document.getElementById('apiStatusText');
     if (k.finnhub || k.twelve) {
-        status.innerHTML = `<span style="color:#10b981;">● البث المباشر مفعّل (${k.finnhub ? 'Finnhub ' : ''}${k.twelve ? '+ TwelveData' : ''})</span>`;
+        const fhHint = k.finnhub ? `Finnhub (${k.finnhub.slice(0, 4)}***)` : '';
+        const tdHint = k.twelve ? `TwelveData (${k.twelve.slice(0, 4)}***)` : '';
+        status.innerHTML = `<span style="color:#10b981;">● محفوظ ومفعّل: ${[fhHint, tdHint].filter(Boolean).join(' + ')}</span>`;
     } else {
-        status.innerText = 'أدخل مفاتيحك المجانية لتفعيل السعر الحي بالثانية وشموع 1m';
+        status.innerText = 'أدخل مفاتيحك المجانية لتفعيل السعر الحي وبيانات ما قبل الافتتاح';
     }
 }
 
@@ -244,6 +245,11 @@ function saveApiKeys() {
     localStorage.setItem('fh_api_key', fh);
     localStorage.setItem('td_api_key', td);
     loadApiKeysUI();
+
+    const btn = document.querySelector('.api-save-btn');
+    btn.innerText = '✓ تم الحفظ';
+    setTimeout(() => { btn.innerText = 'حفظ المفاتيح'; }, 2000);
+
     if (currentSymbol) runAnalysis(currentSymbol, false);
 }
 
@@ -330,7 +336,7 @@ function resolveAnySymbol(rawInput, mode = 'AUTO') {
     };
 }
 
-let currentTvSymbol = 'DGNX';
+let currentTvSymbol = 'NAMI';
 let currentLiveTf = '1';
 
 function renderLiveTvWidget(tvSymbol, interval = '1') {
@@ -395,10 +401,27 @@ async function fetchWithTimeout(url, ms = 7500, parentSignal = null) {
 }
 
 // =========================================================================
-// 1. جلب السعر اللحظي بالثانية (Finnhub API + Twelve Data Quote)
+// 1. جلب السعر الحي الشامل لـ Pre-Market و After-Hours
 // =========================================================================
 async function fetchLiveQuoteUS(symbol, signal = null) {
     const keys = getApiKeys();
+
+    // أولوية قصوى: Twelve Data 1min مع prepost=true (يلتقط السعر الحي في البري ماركت والأفتر أورز)
+    if (keys.twelve) {
+        try {
+            const url = `https://api.twelvedata.com/time_series?symbol=${encodeURIComponent(symbol)}&interval=1min&outputsize=1&prepost=true&apikey=${encodeURIComponent(keys.twelve)}`;
+            const res = await fetchWithTimeout(url, 4500, signal);
+            if (res.ok) {
+                const d = await res.json();
+                if (d && Array.isArray(d.values) && d.values[0]) {
+                    const p = parseFloat(d.values[0].close);
+                    if (p > 0) return { price: p, source: 'Live Pre/Post' };
+                }
+            }
+        } catch (_) {}
+    }
+
+    // احتياطي: Finnhub Quote (الجلسة الرسمية)
     if (keys.finnhub) {
         try {
             const res = await fetchWithTimeout(
@@ -407,19 +430,7 @@ async function fetchLiveQuoteUS(symbol, signal = null) {
             );
             if (res.ok) {
                 const d = await res.json();
-                if (d && d.c > 0) return { price: +d.c, changePct: +d.dp, source: 'Finnhub Live' };
-            }
-        } catch (_) {}
-    }
-    if (keys.twelve) {
-        try {
-            const res = await fetchWithTimeout(
-                `https://api.twelvedata.com/price?symbol=${encodeURIComponent(symbol)}&apikey=${encodeURIComponent(keys.twelve)}`,
-                4500, signal
-            );
-            if (res.ok) {
-                const d = await res.json();
-                if (d && parseFloat(d.price) > 0) return { price: parseFloat(d.price), changePct: null, source: 'TwelveData Live' };
+                if (d && d.c > 0) return { price: +d.c, source: 'Finnhub Live' };
             }
         } catch (_) {}
     }
@@ -427,13 +438,14 @@ async function fetchLiveQuoteUS(symbol, signal = null) {
 }
 
 // =========================================================================
-// 2. جلب شموع الدقيقة (1m) و 15m واليومي مباشرة من Twelve Data API
+// 2. جلب شموع الدقيقة (1m) و 15m واليومي مع تفعيل prepost=true
 // =========================================================================
 async function fetchTwelveTimeSeries(symbol, interval = '1min', outputsize = 120, signal = null) {
     const keys = getApiKeys();
     if (!keys.twelve) return null;
     try {
-        const url = `https://api.twelvedata.com/time_series?symbol=${encodeURIComponent(symbol)}&interval=${interval}&outputsize=${outputsize}&apikey=${encodeURIComponent(keys.twelve)}`;
+        const prepostParam = interval !== '1day' ? '&prepost=true' : '';
+        const url = `https://api.twelvedata.com/time_series?symbol=${encodeURIComponent(symbol)}&interval=${interval}&outputsize=${outputsize}${prepostParam}&apikey=${encodeURIComponent(keys.twelve)}`;
         const res = await fetchWithTimeout(url, 6500, signal);
         if (!res.ok) return null;
         const data = await res.json();
@@ -487,9 +499,10 @@ function parseYahooData(data, yahooSymbol, interval) {
         });
     }
     if (candles.length < 5) throw new Error('few');
-    const livePrice = result.meta?.regularMarketPrice || candles[candles.length - 1].close;
+    const meta = result.meta || {};
+    const livePrice = meta.preMarketPrice || meta.postMarketPrice || meta.regularMarketPrice || candles[candles.length - 1].close;
     candles[candles.length - 1].close = +livePrice.toFixed(4);
-    return { candles, name: result.meta?.shortName || result.meta?.longName || yahooSymbol };
+    return { candles, name: meta.shortName || meta.longName || yahooSymbol, livePrice };
 }
 
 async function fetchYahooSingle(yahooSymbol, range = '1y', interval = '1d', signal = null) {
@@ -600,9 +613,6 @@ function aggregateDailyToWeekly(daily) {
     return [...weeks.values()];
 }
 
-// =========================================================================
-// القياس الهندسي + مناطق العرض والطلب والوقف والنماذج الفنية
-// =========================================================================
 function calcBreakoutMeasuredTargets(candles, price) {
     if (!candles || candles.length < 15) return null;
     const hist = candles.slice(0, -2);
@@ -973,7 +983,7 @@ function updateLinks(info) {
     div.innerHTML = html;
 }
 
-let currentSymbol = '', currentInfo = null, currentRunId = 0;
+let currentSymbol = '', currentInfo = null, currentRunId = 0, isInitialLoaded = false;
 let lastDailyCandles = null, lastPrimaryPat = null;
 
 function renderRiskPanel(last, info, dailyPlan, primaryPat, liveBadgeText = '') {
@@ -1034,7 +1044,6 @@ async function runAnalysis(preset = null, silent = false) {
 
     initCharts();
     fetchErrors.clear();
-    const oldTitle = titleEl.innerText;
     const ranges = silent ? keys.map(k => mtfCharts[k].timeScale().getVisibleLogicalRange()) : null;
 
     const mode = document.getElementById('marketSelect').value;
@@ -1042,6 +1051,7 @@ async function runAnalysis(preset = null, silent = false) {
     currentInfo = info;
 
     if (!silent) {
+        isInitialLoaded = false;
         currentSymbol = raw;
         keys.forEach(clearChart);
         [rRsiSeries, rMacdLine, rSignalLine, rMacdHist].forEach(s => s.setData([]));
@@ -1062,19 +1072,24 @@ async function runAnalysis(preset = null, silent = false) {
     let liveQuote = null;
 
     if (info.market === 'US') {
-        // جلب السعر الحي + شموع 1m و 15m واليومي بالتوازي من Finnhub و Twelve Data
-        const [qRes, td1m, td15m, td1d] = await Promise.all([
-            fetchLiveQuoteUS(info.display, ctrl.signal),
+        const [td1m, td15m, td1d] = await Promise.all([
             fetchTwelveTimeSeries(info.display, '1min', 120, ctrl.signal),
             fetchTwelveTimeSeries(info.display, '15min', 100, ctrl.signal),
             fetchTwelveTimeSeries(info.display, '1day', 220, ctrl.signal)
         ]);
         if (myRunId !== currentRunId) return;
 
-        liveQuote = qRes;
-        if (td1m) { m1 = td1m.candles; gotIntraday['1m'] = true; }
+        if (td1m) {
+            m1 = td1m.candles;
+            gotIntraday['1m'] = true;
+            liveQuote = { price: m1[m1.length - 1].close, source: 'Live Pre/Post' };
+        }
         if (td15m) { m15 = td15m.candles; gotIntraday['15m'] = true; }
         if (td1d) { daily = td1d.candles; weekly = aggregateDailyToWeekly(daily); }
+
+        if (!liveQuote) {
+            liveQuote = await fetchLiveQuoteUS(info.display, ctrl.signal);
+        }
     } else if (info.market === 'CRYPTO' && info.cryptoBase) {
         const cData = await fetchCryptoAllTimeframes(info.cryptoBase, ctrl.signal);
         if (myRunId !== currentRunId) return;
@@ -1084,7 +1099,6 @@ async function runAnalysis(preset = null, silent = false) {
         }
     }
 
-    // إكمال أي فريم ناقص من Yahoo Finance (للسوق السعودي أو عند عدم إدخال مفاتيح API)
     if (!daily) {
         let bestDaily = await fetchYahooSingle(info.yahoo, '1y', '1d', ctrl.signal);
         if (!bestDaily && info.stooq) {
@@ -1095,6 +1109,9 @@ async function runAnalysis(preset = null, silent = false) {
             daily = bestDaily.candles;
             fullName = bestDaily.name || info.display;
             weekly = aggregateDailyToWeekly(daily);
+            if (!liveQuote && bestDaily.livePrice) {
+                liveQuote = { price: bestDaily.livePrice, source: 'Pre/Post Quote' };
+            }
         }
     }
 
@@ -1111,14 +1128,13 @@ async function runAnalysis(preset = null, silent = false) {
     if (myRunId !== currentRunId) return;
 
     if (!daily || daily.length < 5) {
-        if (silent) { titleEl.innerText = oldTitle + ' · تعذر التحديث'; return; }
+        if (silent) return;
         titleEl.innerText = `⚠️ بيانات الشارتات التاريخية غير متوفرة حالياً (${info.display}) — تابع على الشارت الحي أعلاه`;
         [gridEl, ...indEls].forEach(e => e.style.display = 'none');
         fallbackEl.innerHTML = `<p class="ind-label" dir="ltr">${[...fetchErrors].join(' | ')}</p>`;
         return;
     }
 
-    // تحديث آخر شمعة بالسعر الحي الحقيقي إذا توفر من Finnhub أو Twelve Data أو شمعة الدقيقة
     const trueLivePrice = (liveQuote && liveQuote.price > 0)
         ? liveQuote.price
         : (m1 && m1.length ? m1[m1.length - 1].close : daily[daily.length - 1].close);
@@ -1147,6 +1163,7 @@ async function runAnalysis(preset = null, silent = false) {
 
     lastDailyCandles = daily;
     lastPrimaryPat = primaryPat;
+    isInitialLoaded = true;
 
     let statusSuffix = '';
     if (!gotIntraday['1m']) { clearChart('1m'); statusSuffix += ' · 1m غير متوفر'; }
@@ -1204,9 +1221,8 @@ async function runAnalysis(preset = null, silent = false) {
     if (ranges) keys.forEach((k, i) => ranges[i] && mtfCharts[k].timeScale().setVisibleLogicalRange(ranges[i]));
 }
 
-// تحديث السعر الحي بالثانية كل 5 ثوانٍ للأسهم الأمريكية دون إعادة تحميل الشارت
 setInterval(async () => {
-    if (document.hidden || !currentInfo || currentInfo.market !== 'US' || !lastDailyCandles) return;
+    if (document.hidden || !currentInfo || currentInfo.market !== 'US' || !lastDailyCandles || !isInitialLoaded) return;
     const q = await fetchLiveQuoteUS(currentInfo.display);
     if (q && q.price > 0) {
         lastDailyCandles[lastDailyCandles.length - 1].close = q.price;
@@ -1223,10 +1239,12 @@ document.addEventListener('visibilitychange', () => {
     }
 });
 
-setInterval(() => { if (currentSymbol && !document.hidden) runAnalysis(currentSymbol, true); }, CHART_REFRESH_MS);
+setInterval(() => {
+    if (currentSymbol && !document.hidden && isInitialLoaded) runAnalysis(currentSymbol, true);
+}, CHART_REFRESH_MS);
 
 loadApiKeysUI();
-runAnalysis('DGNX');
+runAnalysis('NAMI');
 </script>
 </body>
 </html>
