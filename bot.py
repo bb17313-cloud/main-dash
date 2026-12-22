@@ -1,0 +1,357 @@
+import os
+import io
+import re
+import time
+import urllib.parse
+import requests
+import pandas as pd
+import numpy as np
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+import matplotlib.dates as mdates
+
+# ==============================================================================
+# الإعدادات من متغيرات البيئة (GitHub Secrets أو .env)
+# ==============================================================================
+TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+ALLOWED_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()  # اختياري لحصر البوت بك
+FINNHUB_API_KEY = os.environ.get("FINNHUB_API_KEY", "").strip()
+TWELVE_API_KEY = os.environ.get("TWELVE_API_KEY", "").strip()
+
+TG_API = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}"
+
+KNOWN_CRYPTOS = {
+    'BTC','ETH','SOL','XRP','BNB','ADA','DOGE','AVAX','TRX','DOT','LINK','MATIC','POL',
+    'TON','SHIB','LTC','BCH','UNI','ATOM','NEAR','APT','ARB','OP','INJ','RNDR','FET','SUI','PEPE','WIF','BONK'
+}
+
+ALIAS_MAP = {
+    'TASI': {'yahoo': '^TASI.SR', 'tv': 'TADAWUL:TASI', 'market': 'SA', 'currency': 'ر.س'},
+    'SPX':  {'yahoo': '^GSPC', 'tv': 'FOREXCOM:SPXUSD', 'market': 'US', 'currency': '$'},
+    'SPY':  {'yahoo': 'SPY', 'tv': 'AMEX:SPY', 'market': 'US', 'currency': '$'},
+    'NDX':  {'yahoo': '^NDX', 'tv': 'NASDAQ:NDX', 'market': 'US', 'currency': '$'},
+    'QQQ':  {'yahoo': 'QQQ', 'tv': 'NASDAQ:QQQ', 'market': 'US', 'currency': '$'},
+    'DJI':  {'yahoo': '^DJI', 'tv': 'DJ:DJI', 'market': 'US', 'currency': '$'},
+    'GOLD': {'yahoo': 'GC=F', 'tv': 'TVC:GOLD', 'market': 'COMMODITY', 'currency': '$'},
+    'XAUUSD': {'yahoo': 'GC=F', 'tv': 'OANDA:XAUUSD', 'market': 'COMMODITY', 'currency': '$'},
+    'SILVER': {'yahoo': 'SI=F', 'tv': 'TVC:SILVER', 'market': 'COMMODITY', 'currency': '$'},
+    'OIL':  {'yahoo': 'CL=F', 'tv': 'TVC:USOIL', 'market': 'COMMODITY', 'currency': '$'},
+    'BRENT': {'yahoo': 'BZ=F', 'tv': 'TVC:UKOIL', 'market': 'COMMODITY', 'currency': '$'},
+}
+
+def resolve_symbol(raw: str):
+    clean = raw.strip().upper().replace(" ", "")
+    if clean.startswith("/"):
+        clean = clean[1:]
+    if ":" in clean:
+        clean = clean.split(":")[-1]
+
+    if re.fullmatch(r"[A-Z]+\.[AB]", clean):
+        y = clean.replace(".", "-")
+        return {"display": clean, "market": "US", "currency": "$", "yahoo": y, "tv": clean}
+
+    if clean in ALIAS_MAP:
+        m = ALIAS_MAP[clean]
+        return {"display": clean, "market": m["market"], "currency": m["currency"], "yahoo": m["yahoo"], "tv": m["tv"]}
+
+    if re.fullmatch(r"\d{4}", clean) or clean.endswith(".SR"):
+        code = clean.replace(".SR", "")
+        return {"display": code, "market": "SA", "currency": "ر.س", "yahoo": f"{code}.SR", "tv": f"TADAWUL:{code}"}
+
+    base_crypto = clean.replace("USDT", "").replace("-USD", "")
+    if base_crypto in KNOWN_CRYPTOS or clean.endswith("USDT") or clean.endswith("-USD"):
+        return {"display": base_crypto, "market": "CRYPTO", "currency": "$", "yahoo": f"{base_crypto}-USD", "tv": f"BINANCE:{base_crypto}USDT"}
+
+    return {"display": clean, "market": "US", "currency": "$", "yahoo": clean, "tv": clean}
+
+def fmt_price(v):
+    if v is None or pd.isna(v):
+        return "—"
+    if v < 0.01:
+        return f"{v:.6f}"
+    if v < 1:
+        return f"{v:.4f}"
+    return f"{v:.2f}"
+
+# ==============================================================================
+# جلب البيانات (Yahoo مع Pre/Post + Finnhub + Twelve Data)
+# ==============================================================================
+def fetch_yahoo_candles(yahoo_sym: str, interval="1d", rng="6mo"):
+    headers = {"User-Agent": "Mozilla/5.0"}
+    for host in ("query1", "query2"):
+        url = (f"https://{host}.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(yahoo_sym)}"
+               f"?range={rng}&interval={interval}&includePrePost=true")
+        try:
+            r = requests.get(url, headers=headers, timeout=12)
+            if r.status_code != 200:
+                continue
+            data = r.json()
+            res = data["chart"]["result"][0]
+            ts = res.get("timestamp", [])
+            q = res["indicators"]["quote"][0]
+            rows = []
+            for i, t in enumerate(ts):
+                if q["open"][i] is None or q["close"][i] is None:
+                    continue
+                rows.append({
+                    "time": pd.to_datetime(t, unit="s"),
+                    "open": float(q["open"][i]),
+                    "high": float(q["high"][i]),
+                    "low": float(q["low"][i]),
+                    "close": float(q["close"][i]),
+                })
+            if len(rows) < 5:
+                continue
+            df = pd.DataFrame(rows)
+            meta = res.get("meta", {})
+            live_price = meta.get("preMarketPrice") or meta.get("postMarketPrice") or meta.get("regularMarketPrice") or df["close"].iloc[-1]
+            session_tag = "Pre/Post Market" if (meta.get("preMarketPrice") or meta.get("postMarketPrice")) else "Market Live"
+            return df, float(live_price), session_tag, meta.get("shortName", yahoo_sym)
+        except Exception:
+            continue
+    return None, None, None, yahoo_sym
+
+def fetch_finnhub_quote(symbol: str):
+    if not FINNHUB_API_KEY:
+        return None
+    try:
+        r = requests.get(f"https://finnhub.io/api/v1/quote?symbol={urllib.parse.quote(symbol)}&token={FINNHUB_API_KEY}", timeout=6)
+        d = r.json()
+        if d.get("c", 0) > 0:
+            return float(d["c"])
+    except Exception:
+        pass
+    return None
+
+# ==============================================================================
+# التحليل الفني: مناطق العرض والطلب + الأهداف + الوقف + النماذج + RSI & MACD
+# ==============================================================================
+def analyze_dataframe(df: pd.DataFrame, live_price: float):
+    df = df.copy()
+    df.iloc[-1, df.columns.get_loc("close")] = live_price
+    df.iloc[-1, df.columns.get_loc("high")] = max(df["high"].iloc[-1], live_price)
+    df.iloc[-1, df.columns.get_loc("low")] = min(df["low"].iloc[-1], live_price)
+
+    # ATR
+    high_low = df["high"] - df["low"]
+    high_close = (df["high"] - df["close"].shift()).abs()
+    low_close = (df["low"] - df["close"].shift()).abs()
+    tr = pd.concat([high_low, high_close, low_close], axis=1).max(axis=1)
+    atr = float(tr.tail(14).mean()) if len(tr) >= 14 else live_price * 0.03
+    if pd.isna(atr) or atr <= 0:
+        atr = live_price * 0.03
+    band = atr * 0.25
+
+    # Pivots
+    pivot_lows, pivot_highs = [], []
+    for i in range(2, len(df) - 2):
+        win = df.iloc[i-2:i+3]
+        if df["low"].iloc[i] == win["low"].min():
+            pivot_lows.append(float(df["low"].iloc[i]))
+        if df["high"].iloc[i] == win["high"].max():
+            pivot_highs.append(float(df["high"].iloc[i]))
+
+    def pick_zones(levels):
+        out = []
+        for x in levels:
+            if all(abs(x - y) > band * 2 for y in out):
+                out.append(x)
+        return out[:3]
+
+    demand = pick_zones(sorted([x for x in pivot_lows if x < live_price], reverse=True))
+    supply = pick_zones(sorted([x for x in pivot_highs if x > live_price]))
+
+    sup1 = demand[0] if len(demand) >= 1 else max(live_price - atr * 0.8, 0)
+    sup2 = demand[1] if len(demand) >= 2 else max(sup1 - atr * 1.2, 0)
+
+    if len(supply) > 0:
+        t1 = supply[0]
+        t2 = supply[1] if len(supply) > 1 else t1 + atr * 1.5
+        t3 = supply[2] if len(supply) > 2 else t1 + atr * 3.0
+    else:
+        hist_high = float(df["high"].iloc[:-1].max())
+        hist_low = float(df["low"].min())
+        depth = max(hist_high - hist_low, atr * 2)
+        base = max(live_price, hist_high)
+        t1, t2, t3 = base + depth * 0.5, base + depth * 1.0, base + depth * 1.382
+
+    sl1 = max((demand[0] - band if demand else live_price - atr) - atr * 0.15, live_price * 0.85)
+    sl2 = max((demand[1] - band if len(demand) > 1 else sl1 - atr * 0.8) - atr * 0.2, sl1 * 0.94)
+
+    # RSI (14)
+    delta = df["close"].diff()
+    gain = delta.clip(lower=0).rolling(14).mean()
+    loss = (-delta.clip(upper=0)).rolling(14).mean()
+    rs = gain / loss.replace(0, np.nan)
+    rsi = float((100 - (100 / (1 + rs))).iloc[-1]) if len(df) >= 15 else 50.0
+    if pd.isna(rsi):
+        rsi = 50.0
+
+    # MACD (12, 26, 9)
+    ema12 = df["close"].ewm(span=12, adjust=False).mean()
+    ema26 = df["close"].ewm(span=26, adjust=False).mean()
+    macd_line = ema12 - ema26
+    sig_line = macd_line.ewm(span=9, adjust=False).mean()
+    macd_bull = float(macd_line.iloc[-1]) > float(sig_line.iloc[-1])
+
+    # كشف الاختراق أو القاع/القمة
+    prev_high = float(df["high"].iloc[-25:-2].max()) if len(df) > 25 else float(df["high"].iloc[:-1].max())
+    pattern = "اختراق مقاومة (Breakout) 🚀" if live_price > prev_high else "تجميع / حركة داخل النطاق 📊"
+
+    return {
+        "df": df, "price": live_price, "atr": atr,
+        "demand": demand, "supply": supply,
+        "sup1": sup1, "sup2": sup2,
+        "t1": t1, "t2": t2, "t3": t3,
+        "sl1": sl1, "sl2": sl2,
+        "rsi": rsi, "macd_bull": macd_bull,
+        "pattern": pattern
+    }
+
+# ==============================================================================
+# رسم صورة الشارت الاحترافية لإرسالها في تيليغرام
+# ==============================================================================
+def render_chart_image(info: dict, plan: dict, tf_title="Daily"):
+    df = plan["df"].tail(80).reset_index(drop=True)
+    fig, ax = plt.subplots(figsize=(10, 5.2), dpi=140)
+    fig.patch.set_facecolor("#0f172a")
+    ax.set_facecolor("#0f172a")
+
+    for i, row in df.iterrows():
+        color = "#10b981" if row["close"] >= row["open"] else "#ef4444"
+        ax.plot([i, i], [row["low"], row["high"]], color=color, linewidth=1.1)
+        body_bottom = min(row["open"], row["close"])
+        body_h = max(abs(row["close"] - row["open"]), plan["atr"] * 0.03)
+        ax.bar(i, body_h, bottom=body_bottom, width=0.62, color=color, edgecolor=color)
+
+    # رسم مناطق الطلب (خضراء)
+    for idx, d in enumerate(plan["demand"][:2]):
+        ax.axhline(d, color="#10b981", linestyle="-", linewidth=1.4, alpha=0.9)
+        ax.text(1, d, f" Demand {idx+1}: {fmt_price(d)}", color="#10b981", fontsize=8.5, va="bottom", fontweight="bold")
+
+    # رسم مناطق العرض / الأهداف (حمراء/سماوية)
+    if plan["supply"]:
+        for idx, s in enumerate(plan["supply"][:2]):
+            ax.axhline(s, color="#ef4444", linestyle="-", linewidth=1.4, alpha=0.9)
+            ax.text(1, s, f" Supply {idx+1}: {fmt_price(s)}", color="#ef4444", fontsize=8.5, va="bottom", fontweight="bold")
+    else:
+        for idx, t in enumerate([plan["t1"], plan["t2"]]):
+            ax.axhline(t, color="#38bdf8", linestyle="--", linewidth=1.3, alpha=0.9)
+            ax.text(1, t, f" Target {idx+1}: {fmt_price(t)}", color="#38bdf8", fontsize=8.5, va="bottom", fontweight="bold")
+
+    # رسم وقف الخسارة
+    ax.axhline(plan["sl1"], color="#f59e0b", linestyle=":", linewidth=1.4)
+    ax.text(len(df) - 1, plan["sl1"], f"SL1: {fmt_price(plan['sl1'])} ", color="#f59e0b", fontsize=8.5, ha="right", va="top", fontweight="bold")
+
+    # السعر الحالي
+    ax.axhline(plan["price"], color="#ffffff", linestyle="--", linewidth=1.0, alpha=0.7)
+    ax.set_title(f"{info['display']} ({tf_title}) | Live: {fmt_price(plan['price'])} {info['currency']}", color="#f8fafc", fontsize=12, fontweight="bold", pad=10)
+
+    ax.tick_params(colors="#94a3b8", labelsize=8.5)
+    ax.grid(color="#1e293b", linestyle="-", linewidth=0.6)
+    for spine in ax.spines.values():
+        spine.set_color("#334155")
+
+    buf = io.BytesIO()
+    plt.tight_layout()
+    plt.savefig(buf, format="png", facecolor=fig.get_facecolor())
+    plt.close(fig)
+    buf.seek(0)
+    return buf
+
+# ==============================================================================
+# إرسال الرسائل والصور لتيليغرام واستقبال الأوامر
+# ==============================================================================
+def send_telegram_analysis(chat_id: str, raw_symbol: str):
+    info = resolve_symbol(raw_symbol)
+    requests.post(f"{TG_API}/sendChatAction", json={"chat_id": chat_id, "action": "upload_photo"}, timeout=5)
+
+    # جلب اليومي + 15 دقيقة مع شمول البري ماركت
+    df_daily, live_price, session_tag, full_name = fetch_yahoo_candles(info["yahoo"], interval="1d", rng="6mo")
+    if df_daily is None:
+        requests.post(f"{TG_API}/sendMessage", json={
+            "chat_id": chat_id,
+            "text": f"⚠️ تعذر جلب بيانات الرمز *{info['display']}* حالياً. تأكد من صحة الرمز.",
+            "parse_mode": "Markdown"
+        })
+        return
+
+    # إذا كان السوق الأمريكي مفتوحاً رسمياً وكان Finnhub أحدث
+    if info["market"] == "US" and session_tag == "Market Live":
+        fh_p = fetch_finnhub_quote(info["display"])
+        if fh_p:
+            live_price = fh_p
+
+    plan = analyze_dataframe(df_daily, live_price)
+    chart_buf = render_chart_image(info, plan, tf_title="Daily + Pre/Post")
+
+    cur = info["currency"]
+    rsi_status = "تشبع شرائي 🔥" if plan["rsi"] >= 70 else ("تشبع بيعي 🧊" if plan["rsi"] <= 30 else "متوازن ⚖️")
+    macd_status = "إيجابي صاعد 🟢" if plan["macd_bull"] else "سلبي هابط 🔴"
+
+    links = f"🔗 [TradingView](https://www.tradingview.com/chart/?symbol={urllib.parse.quote(info['tv'])})"
+    if info["market"] == "US":
+        s_low = info["display"].lower()
+        s_up = info["display"].upper()
+        links += (
+            f" | [ChartExchange](https://chartexchange.com/symbol/nasdaq-{s_low}/)"
+            f" | [Borrow Fee](https://chartexchange.com/symbol/nasdaq-{s_low}/borrow-fee/)"
+            f" | [Dilution](https://dilutiontracker.com/app/search/{s_up})"
+        )
+
+    caption = (
+        f"📊 *التحليل الفني: {full_name} ({info['display']})*\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"💵 *السعر الحالي ({session_tag}):* `{fmt_price(plan['price'])} {cur}`\n"
+        f"📐 *الحالة الفنية:* {plan['pattern']}\n\n"
+        f"🟢 *منطقة الدخول / الدعم (Demand):*\n"
+        f"   • الدعم الأول: `{fmt_price(plan['sup1'])} {cur}`\n"
+        f"   • الدعم الثاني: `{fmt_price(plan['sup2'])} {cur}`\n\n"
+        f"🎯 *الأهداف السعرية (Targets):*\n"
+        f"   • الهدف الأول (T1): `{fmt_price(plan['t1'])} {cur}`\n"
+        f"   • الهدف الثاني (T2): `{fmt_price(plan['t2'])} {cur}`\n"
+        f"   • الهدف الثالث (T3): `{fmt_price(plan['t3'])} {cur}`\n\n"
+        f"🛑 *إدارة المخاطر (Stop Loss):*\n"
+        f"   • وقف أول (SL1): `{fmt_price(plan['sl1'])} {cur}`\n"
+        f"   • وقف ثاني (SL2): `{fmt_price(plan['sl2'])} {cur}`\n\n"
+        f"📈 *المؤشرات:* RSI `{plan['rsi']:.1f}` ({rsi_status}) | MACD: {macd_status}\n"
+        f"{links}"
+    )
+
+    requests.post(
+        f"{TG_API}/sendPhoto",
+        data={"chat_id": chat_id, "caption": caption, "parse_mode": "Markdown"},
+        files={"photo": ("chart.png", chart_buf, "image/png")},
+        timeout=20
+    )
+
+def run_bot_polling():
+    print("🤖 Telegram Analysis Bot is running...")
+    offset = 0
+    while True:
+        try:
+            r = requests.get(f"{TG_API}/getUpdates", params={"offset": offset, "timeout": 30}, timeout=35).json()
+            for upd in r.get("result", []):
+                offset = upd["update_id"] + 1
+                msg = upd.get("message") or upd.get("channel_post")
+                if not msg or "text" not in msg:
+                    continue
+                chat_id = str(msg["chat"]["id"])
+                if ALLOWED_CHAT_ID and chat_id != ALLOWED_CHAT_ID:
+                    continue
+                text = msg["text"].strip()
+                if text in ("/start", "/help"):
+                    requests.post(f"{TG_API}/sendMessage", json={
+                        "chat_id": chat_id,
+                        "text": "أهلاً بك! 👋 أرسل أي رمز سهم (مثل `NAMI` أو `SMCI` أو `2222` أو `GOLD` أو `BTC`) وسأرسل لك الشارت والتحليل ومناطق العرض والطلب والأهداف فوراً.",
+                        "parse_mode": "Markdown"
+                    })
+                elif len(text) <= 20:
+                    send_telegram_analysis(chat_id, text)
+        except Exception as e:
+            print("Polling error:", e)
+            time.sleep(3)
+
+if __name__ == "__main__":
+    run_bot_polling()
