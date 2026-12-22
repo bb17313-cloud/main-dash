@@ -93,7 +93,7 @@ def fmt_price(v):
 def esc_html(text: str):
     return str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
-def fetch_yahoo_candles(yahoo_sym: str, interval="1d", rng="1y"):
+def fetch_yahoo_candles(yahoo_sym: str, interval="1d", rng="6mo"):
     headers = {"User-Agent": "Mozilla/5.0"}
     for host in ("query1", "query2"):
         url = (f"https://{host}.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(yahoo_sym)}"
@@ -167,14 +167,18 @@ def get_true_live_price(info: dict, df_5m: pd.DataFrame, meta_5m: dict, df_daily
         post_p = periods.get("post", {})
 
         if pre_p.get("start", 0) <= last_ts < pre_p.get("end", 0):
-            lbl_full, lbl_short = "Pre-Market 🌅", "Pre-Market"
+            lbl = "Pre-Market 🌅"
+            short_lbl = "Pre-Market"
         elif post_p.get("start", 0) <= last_ts < post_p.get("end", 0):
-            lbl_full, lbl_short = "After-Hours 🌙", "After-Hours"
+            lbl = "After-Hours 🌙"
+            short_lbl = "After-Hours"
         elif reg_p.get("start", 0) <= last_ts < reg_p.get("end", 0):
-            lbl_full, lbl_short = "Market Live 🟢", "Live"
+            lbl = "Market Live 🟢"
+            short_lbl = "Live"
         else:
-            lbl_full, lbl_short = "Market Live 🟢", "Live"
-        candidates.append((last_ts, last_close, lbl_full, lbl_short))
+            lbl = "Market Live 🟢"
+            short_lbl = "Live"
+        candidates.append((last_ts, last_close, lbl, short_lbl))
 
     if meta.get("preMarketPrice") and meta.get("preMarketTime"):
         candidates.append((int(meta["preMarketTime"]), float(meta["preMarketPrice"]), "Pre-Market 🌅", "Pre-Market"))
@@ -185,21 +189,20 @@ def get_true_live_price(info: dict, df_5m: pd.DataFrame, meta_5m: dict, df_daily
 
     if candidates:
         candidates.sort(key=lambda x: x[0], reverse=True)
-        best_ts, best_price, best_full, best_short = candidates[0]
+        best_ts, best_price, best_label, short_lbl = candidates[0]
         if info["market"] == "US":
             td_p = fetch_twelve_live(info["display"])
             if td_p and td_p > 0:
                 best_price = td_p
         dt_utc = datetime.fromtimestamp(best_ts, tz=timezone.utc).strftime("%H:%M UTC")
-        return best_price, f"{best_full} ({dt_utc})", best_short
+        return best_price, f"{best_label} ({dt_utc})", short_lbl
 
     fallback = float(df_daily["close"].iloc[-1])
     return fallback, "Last Close", "Live"
 
-def build_summary_plan(df_daily: pd.DataFrame, df_hourly: pd.DataFrame, live_price: float, meta_daily: dict = None):
-    """بناء التقرير الفني المختصر الدقيق (3 دعوم + القاع الرئيسي 52W Low + 3 أهداف + 3 وقف خسارة)."""
+def build_summary_report(df_daily: pd.DataFrame, df_hourly: pd.DataFrame, live_price: float, meta_daily: dict):
+    """بناء التقرير التحليلي الأول (الرسالة الأولى قبل الشارتات)."""
     df = df_daily.copy()
-    meta_daily = meta_daily or {}
     df.iloc[-1, df.columns.get_loc("close")] = live_price
     df.iloc[-1, df.columns.get_loc("high")] = max(df["high"].iloc[-1], live_price)
     df.iloc[-1, df.columns.get_loc("low")] = min(df["low"].iloc[-1], live_price)
@@ -233,8 +236,7 @@ def build_summary_plan(df_daily: pd.DataFrame, df_hourly: pd.DataFrame, live_pri
 
     hist_min = float(df["low"].iloc[:-1].min()) if len(df) > 1 else float(df["low"].min())
     w52_low = meta_daily.get("fiftyTwoWeekLow")
-    major_low = float(w52_low) if (w52_low and float(w52_low) > 0) else hist_min
-    major_low = min(major_low, hist_min)
+    major_low = min(float(w52_low), hist_min) if (w52_low and float(w52_low) > 0) else hist_min
 
     min_gap = max(atr_d * 0.35, live_price * 0.025)
 
@@ -298,7 +300,6 @@ def build_summary_plan(df_daily: pd.DataFrame, df_hourly: pd.DataFrame, live_pri
     pattern = "اختراق مقاومة (Breakout) 🚀" if live_price > prev_high else "تجميع / حركة داخل النطاق 📊"
 
     return {
-        "price": live_price,
         "sup1": sup1, "sup2": sup2, "sup3": sup3, "sup3_label": sup3_label,
         "major_low": major_low, "show_separate_major": show_separate_major,
         "t1": t1, "t2": t2, "t3": t3,
@@ -308,8 +309,8 @@ def build_summary_plan(df_daily: pd.DataFrame, df_hourly: pd.DataFrame, live_pri
         "pattern": pattern
     }
 
-def analyze_chart_timeframe(df_in: pd.DataFrame, live_price: float, max_candles: int = 130, major_low: float = None):
-    """استخراج مناطق الطلب والعرض و3 مستويات وقف خسارة للرسم على الشارت."""
+def analyze_timeframe(df_in: pd.DataFrame, live_price: float, max_candles: int = 130, major_low: float = None):
+    """استخراج مناطق الطلب والعرض و3 مستويات وقف للشارت."""
     df = df_in.tail(max_candles).copy().reset_index(drop=True)
     df.iloc[-1, df.columns.get_loc("close")] = live_price
     df.iloc[-1, df.columns.get_loc("high")] = max(df["high"].iloc[-1], live_price)
@@ -388,8 +389,230 @@ def analyze_chart_timeframe(df_in: pd.DataFrame, live_price: float, max_candles:
         "sl1": sl1, "sl2": sl2, "sl3": sl3
     }
 
-def render_classic_chart(info: dict, plan: dict, chart_title: str, date_fmt: str, session_short: str):
+def render_classic_chart(info: dict, plan: dict, chart_title: str, date_fmt: str, session_label: str):
+    """رسم الشارت النظيف بنفس الإعدادات والشكل الظاهر في الصور."""
     df = plan["df"].reset_index(drop=True)
     n = len(df)
 
-    fig, ax
+    fig, ax = plt.subplots(figsize=(10.5, 5.4), dpi=150)
+    fig.patch.set_facecolor("#ffffff")
+    ax.set_facecolor("#ffffff")
+
+    for z_bot, z_top in plan["demands"]:
+        ax.axhspan(z_bot, z_top, color="#86efac", alpha=0.45, zorder=1)
+        ax.axhline(z_bot, color="#22c55e", linewidth=0.5, alpha=0.5, zorder=1)
+        mid_y = (z_bot + z_top) / 2.0
+        ax.text(n + 0.6, mid_y, f"{fmt_price(z_bot)}", color="#15803d", fontsize=7.5, va="center", ha="left", fontweight="bold")
+
+    for z_bot, z_top in plan["supplies"]:
+        ax.axhspan(z_bot, z_top, color="#fca5a5", alpha=0.42, zorder=1)
+        ax.axhline(z_top, color="#ef4444", linewidth=0.5, alpha=0.45, zorder=1)
+        mid_y = (z_bot + z_top) / 2.0
+        ax.text(n + 0.6, mid_y, f"{fmt_price(z_top)}", color="#b91c1c", fontsize=7.5, va="center", ha="left", fontweight="bold")
+
+    for sl_val, sl_name in [(plan["sl1"], "SL1"), (plan["sl2"], "SL2"), (plan["sl3"], "SL3")]:
+        ax.axhline(sl_val, color="#84cc16", linestyle="--", linewidth=0.95, alpha=0.9, zorder=2)
+        ax.text(n + 0.6, sl_val, f"{fmt_price(sl_val)} ({sl_name})", color="#4d7c0f", fontsize=7.3, va="center", ha="left", fontweight="bold")
+
+    for i, row in df.iterrows():
+        is_up = row["close"] >= row["open"]
+        c_color = "#22c55e" if is_up else "#ef4444"
+        ax.plot([i, i], [row["low"], row["high"]], color=c_color, linewidth=1.0, zorder=3)
+        body_bot = min(row["open"], row["close"])
+        body_h = max(abs(row["close"] - row["open"]), plan["atr"] * 0.025)
+        ax.bar(i, body_h, bottom=body_bot, width=0.58, color=c_color, edgecolor=c_color, zorder=4)
+
+    ax.axhline(plan["price"], color="#0284c7", linestyle=":", linewidth=1.0, alpha=0.85, zorder=5)
+    ax.text(n + 0.6, plan["price"], f"{fmt_price(plan['price'])} ◄", color="#0369a1", fontsize=7.8, va="center", ha="left", fontweight="bold")
+
+    legend_elements = [
+        Patch(facecolor="#86efac", edgecolor="none", alpha=0.7, label="Demand"),
+        Patch(facecolor="#fca5a5", edgecolor="none", alpha=0.7, label="Supply"),
+        Line2D([0], [0], color="#84cc16", linestyle="--", linewidth=1.1, label="Stop Loss"),
+    ]
+    ax.legend(handles=legend_elements, loc="upper left", frameon=True, facecolor="#ffffff", edgecolor="#cbd5e1", fontsize=8.5)
+
+    ax.set_xlim(-1, n + 7.5)
+    tick_indices = np.linspace(0, n - 1, min(7, n), dtype=int)
+    ax.set_xticks(tick_indices)
+    ax.set_xticklabels([df["time"].iloc[idx].strftime(date_fmt) for idx in tick_indices], fontsize=8, color="#334155")
+    ax.tick_params(axis="y", labelsize=8.5, colors="#334155")
+    ax.grid(color="#e2e8f0", linestyle="-", linewidth=0.5, zorder=0)
+
+    for spine in ax.spines.values():
+        spine.set_color("#64748b")
+        spine.set_linewidth(0.8)
+
+    ax.set_title(f"{info['display']} - {chart_title} | {session_label}: {fmt_price(plan['price'])}", fontsize=10.5, fontweight="bold", color="#0f172a", pad=8)
+
+    buf = io.BytesIO()
+    plt.tight_layout()
+    plt.savefig(buf, format="png", facecolor="#ffffff")
+    plt.close(fig)
+    buf.seek(0)
+    return buf
+
+def send_telegram_analysis(chat_id: str, raw_symbol: str):
+    info = resolve_symbol(raw_symbol)
+    print(f"Analyzing {info['display']} for chat {chat_id}...", flush=True)
+    try:
+        HTTP.post(f"{TG_API}/sendChatAction", json={"chat_id": chat_id, "action": "typing"}, timeout=5)
+    except Exception:
+        pass
+
+    df_daily, meta_daily, full_name = fetch_yahoo_candles(info["yahoo"], interval="1d", rng="1y")
+    if df_daily is None:
+        HTTP.post(f"{TG_API}/sendMessage", json={
+            "chat_id": chat_id,
+            "text": f"⚠️ تعذر جلب بيانات الرمز <b>{esc_html(info['display'])}</b> حالياً.",
+            "parse_mode": "HTML"
+        }, timeout=10)
+        return
+
+    df_weekly, _, _ = fetch_yahoo_candles(info["yahoo"], interval="1wk", rng="2y")
+    df_1h, _, _ = fetch_yahoo_candles(info["yahoo"], interval="1h", rng="2mo")
+    df_2h = resample_to_2h(df_1h)
+    df_15m, _, _ = fetch_yahoo_candles(info["yahoo"], interval="15m", rng="10d")
+    df_5m, meta_5m, _ = fetch_yahoo_candles(info["yahoo"], interval="5m", rng="2d")
+
+    live_price, session_tag, session_short = get_true_live_price(info, df_5m, meta_5m, df_daily, meta_daily)
+    summary = build_summary_report(df_daily, df_1h, live_price, meta_daily)
+
+    # 1️⃣ إرسال الرسالة الأولى (التحليل الفني المختصر بنفس الصيغة المطلوبة)
+    cur = esc_html(info["currency"])
+    rsi_status = "تشبع شرائي 🔥" if summary["rsi"] >= 70 else ("تشبع بيعي 🧊" if summary["rsi"] <= 30 else "متوازن ⚖️")
+    macd_status = "إيجابي صاعد 🟢" if summary["macd_bull"] else "سلبي هابط 🔴"
+
+    tv_url = f"https://www.tradingview.com/chart/?symbol={urllib.parse.quote(info['tv'])}"
+    links = f'🔗 <a href="{tv_url}">TradingView</a>'
+    if info["market"] == "US":
+        s_low = info["display"].lower()
+        s_up = info["display"].upper()
+        links += (
+            f' | <a href="https://chartexchange.com/symbol/nasdaq-{s_low}/">ChartExchange</a>'
+            f' | <a href="https://chartexchange.com/symbol/nasdaq-{s_low}/borrow-fee/">Borrow Fee</a>'
+            f' | <a href="https://dilutiontracker.com/app/search/{s_up}">Dilution</a>'
+        )
+
+    major_line = ""
+    if summary["show_separate_major"]:
+        major_line = f"   • 🏛️ <b>الدعم الرئيسي (قاع 52 أسبوعاً):</b> <code>{fmt_price(summary['major_low'])} {cur}</code>\n"
+
+    first_message = (
+        f"📊 <b>التحليل الفني: {esc_html(full_name)} ({esc_html(info['display'])})</b>\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"💵 <b>السعر الحالي [{esc_html(session_tag)}]:</b> <code>{fmt_price(live_price)} {cur}</code>\n"
+        f"📐 <b>الحالة الفنية:</b> {esc_html(summary['pattern'])}\n"
+        f"💡 <b>قرار الدخول:</b> {esc_html(summary['entry_advice'])}\n\n"
+        f"🟢 <b>مناطق الدخول / الدعم (Demand):</b>\n"
+        f"   • الدعم الأول: <code>{fmt_price(summary['sup1'])} {cur}</code>\n"
+        f"   • الدعم الثاني: <code>{fmt_price(summary['sup2'])} {cur}</code>\n"
+        f"   • الدعم الثالث ({esc_html(summary['sup3_label'])}): <code>{fmt_price(summary['sup3'])} {cur}</code>\n"
+        f"{major_line}\n"
+        f"🎯 <b>الأهداف السعرية (Targets):</b>\n"
+        f"   • الهدف الأول (T1): <code>{fmt_price(summary['t1'])} {cur}</code>\n"
+        f"   • الهدف الثاني (T2): <code>{fmt_price(summary['t2'])} {cur}</code>\n"
+        f"   • الهدف الثالث (T3): <code>{fmt_price(summary['t3'])} {cur}</code>\n\n"
+        f"🛑 <b>إدارة المخاطر (Stop Loss):</b>\n"
+        f"   • وقف أول (SL1): <code>{fmt_price(summary['sl1'])} {cur}</code>\n"
+        f"   • وقف ثاني (SL2): <code>{fmt_price(summary['sl2'])} {cur}</code>\n"
+        f"   • وقف ثالث (SL3): <code>{fmt_price(summary['sl3'])} {cur}</code>\n\n"
+        f"📈 <b>المؤشرات:</b> RSI <code>{summary['rsi']:.1f}</code> ({rsi_status}) | MACD: {macd_status}\n"
+        f"{links}"
+    )
+
+    HTTP.post(f"{TG_API}/sendMessage", json={
+        "chat_id": chat_id,
+        "text": first_message,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True
+    }, timeout=15)
+
+    # 2️⃣ إرسال الشارتات الأربعة مباشرة بعدها
+    major_low = summary["major_low"]
+    plan_d = analyze_timeframe(df_daily, live_price, max_candles=130, major_low=major_low)
+    plan_2h = analyze_timeframe(df_2h if df_2h is not None else df_daily, live_price, max_candles=120, major_low=major_low)
+    plan_w = analyze_timeframe(df_weekly if df_weekly is not None else df_daily, live_price, max_candles=104, major_low=major_low)
+    plan_15m = analyze_timeframe(df_15m if df_15m is not None else df_5m, live_price, max_candles=110)
+
+    sym_esc = esc_html(info['display'])
+    charts_to_send = [
+        (plan_d, "Daily (6M)", "%d %b", f"📈 <b>{sym_esc} • الشارت اليومي ومناطق العرض والطلب</b>"),
+        (plan_2h, "2H", "%d %b %H:%M", f"⏱️ <b>{sym_esc} • شارت الساعتين (2H) ومناطق العرض والطلب</b>"),
+        (plan_w, "Weekly (2Y)", "%b %y", f"🗓️ <b>{sym_esc} • الشارت الأسبوعي (Weekly) ومناطق العرض والطلب</b>"),
+        (plan_15m, "15m", "%d %b %H:%M", f"⚡ <b>{sym_esc} • شارت 15 دقيقة ومناطق العرض والطلب</b>"),
+    ]
+
+    for pl, title_en, d_fmt, cap in charts_to_send:
+        img_buf = render_classic_chart(info, pl, title_en, d_fmt, session_short)
+        HTTP.post(
+            f"{TG_API}/sendPhoto",
+            data={"chat_id": chat_id, "caption": cap, "parse_mode": "HTML"},
+            files={"photo": ("chart.png", img_buf, "image/png")},
+            timeout=25
+        )
+        time.sleep(0.35)
+
+def run_bot_polling():
+    global HTTP
+    for attempt in range(10):
+        try:
+            HTTP = create_resilient_session()
+            me = HTTP.get(f"{TG_API}/getMe", timeout=12).json()
+            print("Bot info:", me, flush=True)
+            wh = HTTP.get(f"{TG_API}/deleteWebhook", params={"drop_pending_updates": False}, timeout=12).json()
+            print("deleteWebhook:", wh, flush=True)
+            break
+        except Exception as e:
+            print(f"Init attempt {attempt+1} failed: {e}", flush=True)
+            time.sleep(3)
+
+    if ALLOWED_CHAT_ID:
+        try:
+            HTTP.post(f"{TG_API}/sendMessage", json={
+                "chat_id": ALLOWED_CHAT_ID,
+                "text": "✅ البوت متصل وجاهز بالتقرير التحليلي + 4 شارتات بالسعر اللحظي Live!"
+            }, timeout=10)
+        except Exception as e:
+            print("Startup notify failed:", e, flush=True)
+
+    offset = 0
+    while True:
+        try:
+            r = HTTP.get(f"{TG_API}/getUpdates", params={"offset": offset, "timeout": 20}, timeout=25).json()
+            if not r.get("ok"):
+                time.sleep(5)
+                continue
+
+            for upd in r.get("result", []):
+                offset = upd["update_id"] + 1
+                msg = upd.get("message") or upd.get("channel_post") or upd.get("edited_message")
+                if not msg or "text" not in msg:
+                    continue
+                chat_id = str(msg["chat"]["id"])
+                text = msg["text"].strip()
+                if "@" in text:
+                    text = text.split("@")[0].strip()
+
+                if text == "/id":
+                    HTTP.post(f"{TG_API}/sendMessage", json={
+                        "chat_id": chat_id,
+                        "text": f"🆔 رقم المحادثة (CHAT_ID):\n<code>{chat_id}</code>",
+                        "parse_mode": "HTML"
+                    }, timeout=10)
+                    continue
+
+                if text in ("/start", "/help"):
+                    HTTP.post(f"{TG_API}/sendMessage", json={
+                        "chat_id": chat_id,
+                        "text": "أهلاً بك! 👋 أرسل أي رمز سهم (مثل TPET أو SMCI أو 4040 أو GOLD) وسأرسل لك التقرير التحليلي متبوعاً بـ 4 شارتات بالسعر اللحظي Live."
+                    }, timeout=10)
+                elif len(text) <= 20:
+                    send_telegram_analysis(chat_id, text)
+        except Exception as e:
+            print("Polling connection reset (retrying in 3s):", e, flush=True)
+            HTTP = create_resilient_session()
+            time.sleep(3)
+
+if __name__ == "__main__":
+    run_bot_polling()
