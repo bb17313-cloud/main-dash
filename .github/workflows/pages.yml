@@ -1,0 +1,107 @@
+name: pages
+on:
+  push:
+  schedule:
+    - cron: '0 */3 * * 0-5'
+  workflow_dispatch:
+    inputs:
+      symbol:
+        description: 'الرمز (مثال: DGNX أو ONDS أو 2200 أو SPX)'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/cache@v4
+        with:
+          path: data
+          key: data-${{ github.run_id }}
+          restore-keys: data-
+
+      - shell: python
+        env:
+          SYMBOL: ${{ inputs.symbol }}
+        run: |
+          import json, os, re, shutil, time, urllib.parse, urllib.request
+          from concurrent.futures import ThreadPoolExecutor
+
+          os.makedirs('data', exist_ok=True)
+          for f in os.listdir('data'):
+              if time.time() - os.path.getmtime('data/' + f) > 86400:
+                  os.remove('data/' + f)
+
+          alias = {'TASI': '^TASI.SR', 'SPX': '^GSPC', 'NDX': '^NDX', 'DJI': '^DJI', 'VIX': '^VIX'}
+          defaults = ['DGNX', 'GRRR', 'ONDS', 'TASI', '2222', '1120', 'SPX', 'NDX']
+          inputs = [x for x in re.split(r'[\s,،]+', os.environ.get('SYMBOL', '').upper()) if x]
+
+          symbols = []
+          for x in inputs + defaults:
+              x = x.split(':')[-1]
+              if not x:
+                  continue
+              if re.fullmatch(r'\d{4}', x):
+                  x += '.SR'
+              elif re.fullmatch(r'[A-Z]+\.[AB]', x):
+                  x = x.replace('.', '-')
+              mapped = alias.get(x, x)
+              if mapped not in symbols:
+                  symbols.append(mapped)
+
+          def fetch(job):
+              sym, interval, rng = job
+              url = (f'https://query1.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(sym)}'
+                     f'?range={rng}&interval={interval}&includePrePost=false')
+              for attempt in range(3):
+                  try:
+                      host = 'query1' if attempt % 2 == 0 else 'query2'
+                      req = urllib.request.Request(url.replace('query1', host), headers={'User-Agent': 'Mozilla/5.0'})
+                      body = urllib.request.urlopen(req, timeout=20).read()
+                      if not json.loads(body)['chart']['result'][0].get('timestamp'):
+                          raise ValueError('empty')
+                      name = re.sub(r'[^A-Za-z0-9.\-]', '_', sym)
+                      with open(f'data/{name}_{interval}.json', 'wb') as f:
+                          f.write(body)
+                      return 1
+                  except Exception as e:
+                      code = getattr(e, 'code', None)
+                      if code != 404 and attempt < 2:
+                          time.sleep(5 * (attempt + 1) if code == 429 else 1.5)
+                          continue
+                      return 0
+
+          jobs = [(s, i, r) for s in symbols for i, r in (('1d', '1y'), ('1h', '1mo'), ('15m', '5d'))]
+          with ThreadPoolExecutor(4) as pool:
+              saved = sum(pool.map(fetch, jobs))
+          print('saved', saved)
+
+          shutil.rmtree('_site', ignore_errors=True)
+          os.makedirs('_site/data', exist_ok=True)
+          if os.path.exists('index.html'):
+              shutil.copy2('index.html', '_site/index.html')
+          for f in os.listdir('data'):
+              shutil.copy2(f'data/{f}', f'_site/data/{f}')
+
+      - run: tar -cvf artifact.tar -C _site .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: github-pages
+          path: artifact.tar
+          retention-days: 1
+
+      - uses: actions/deploy-pages@v4
