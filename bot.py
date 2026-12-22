@@ -3,6 +3,7 @@ import io
 import re
 import time
 import urllib.parse
+from datetime import datetime, timezone
 import requests
 import pandas as pd
 import numpy as np
@@ -77,7 +78,7 @@ def fetch_yahoo_candles(yahoo_sym: str, interval="1d", rng="6mo"):
     headers = {"User-Agent": "Mozilla/5.0"}
     for host in ("query1", "query2"):
         url = (f"https://{host}.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(yahoo_sym)}"
-               f"?range={rng}&interval={interval}&includePrePost=true")
+               f"?range={rng}&interval={interval}&includePrePost=true&_={int(time.time())}")
         try:
             r = requests.get(url, headers=headers, timeout=12)
             if r.status_code != 200:
@@ -91,34 +92,82 @@ def fetch_yahoo_candles(yahoo_sym: str, interval="1d", rng="6mo"):
                 if q["open"][i] is None or q["close"][i] is None:
                     continue
                 rows.append({
+                    "ts": int(t),
                     "time": pd.to_datetime(t, unit="s"),
                     "open": float(q["open"][i]),
                     "high": float(q["high"][i]),
                     "low": float(q["low"][i]),
                     "close": float(q["close"][i]),
                 })
-            if len(rows) < 5:
+            if len(rows) < 2:
                 continue
             df = pd.DataFrame(rows)
             meta = res.get("meta", {})
-            live_price = meta.get("preMarketPrice") or meta.get("postMarketPrice") or meta.get("regularMarketPrice") or df["close"].iloc[-1]
-            session_tag = "Pre/Post Market" if (meta.get("preMarketPrice") or meta.get("postMarketPrice")) else "Market Live"
-            return df, float(live_price), session_tag, meta.get("shortName", yahoo_sym)
+            return df, meta, meta.get("shortName") or meta.get("longName") or yahoo_sym
         except Exception:
             continue
-    return None, None, None, yahoo_sym
+    return None, {}, yahoo_sym
 
-def fetch_finnhub_quote(symbol: str):
-    if not FINNHUB_API_KEY:
+def fetch_twelve_live(symbol: str):
+    if not TWELVE_API_KEY:
         return None
     try:
-        r = requests.get(f"https://finnhub.io/api/v1/quote?symbol={urllib.parse.quote(symbol)}&token={FINNHUB_API_KEY}", timeout=6)
-        d = r.json()
-        if d.get("c", 0) > 0:
-            return float(d["c"])
+        url = f"https://api.twelvedata.com/price?symbol={urllib.parse.quote(symbol)}&prepost=true&apikey={TWELVE_API_KEY}"
+        r = requests.get(url, timeout=6).json()
+        if "price" in r:
+            return float(r["price"])
     except Exception:
         pass
     return None
+
+def get_true_live_price(info: dict, df_daily: pd.DataFrame, meta_daily: dict):
+    """يجلب السعر اللحظي الحقيقي (Pre-Market / Live / After-Hours) بمقارنة أحدث توقيت زمني."""
+    df_intra, meta_intra, _ = fetch_yahoo_candles(info["yahoo"], interval="5m", rng="2d")
+    meta = meta_intra if meta_intra else meta_daily
+
+    candidates = []  # (timestamp, price, session_label)
+
+    # 1. آخر شمعة 5 دقائق شاملة Pre/Post Market
+    if df_intra is not None and len(df_intra) > 0:
+        last_row = df_intra.iloc[-1]
+        last_ts = int(last_row["ts"])
+        last_close = float(last_row["close"])
+        periods = meta.get("currentTradingPeriod", {})
+        pre_p = periods.get("pre", {})
+        reg_p = periods.get("regular", {})
+        post_p = periods.get("post", {})
+
+        if pre_p.get("start", 0) <= last_ts < pre_p.get("end", 0):
+            lbl = "Pre-Market 🌅"
+        elif post_p.get("start", 0) <= last_ts < post_p.get("end", 0):
+            lbl = "After-Hours 🌙"
+        elif reg_p.get("start", 0) <= last_ts < reg_p.get("end", 0):
+            lbl = "Market Live 🟢"
+        else:
+            lbl = "Latest Extended ⏱️"
+        candidates.append((last_ts, last_close, lbl))
+
+    # 2. حقول meta المباشرة مع توقيتها الفعلي
+    if meta.get("preMarketPrice") and meta.get("preMarketTime"):
+        candidates.append((int(meta["preMarketTime"]), float(meta["preMarketPrice"]), "Pre-Market 🌅"))
+    if meta.get("postMarketPrice") and meta.get("postMarketTime"):
+        candidates.append((int(meta["postMarketTime"]), float(meta["postMarketPrice"]), "After-Hours 🌙"))
+    if meta.get("regularMarketPrice") and meta.get("regularMarketTime"):
+        candidates.append((int(meta["regularMarketTime"]), float(meta["regularMarketPrice"]), "Market Live 🟢"))
+
+    if candidates:
+        candidates.sort(key=lambda x: x[0], reverse=True)
+        best_ts, best_price, best_label = candidates[0]
+        # إذا كان هناك Twelve Data للسوق الأمريكي نتحقق منه
+        if info["market"] == "US":
+            td_p = fetch_twelve_live(info["display"])
+            if td_p and td_p > 0:
+                best_price = td_p
+        dt_utc = datetime.fromtimestamp(best_ts, tz=timezone.utc).strftime("%H:%M UTC")
+        return best_price, f"{best_label} ({dt_utc})"
+
+    fallback = float(df_daily["close"].iloc[-1])
+    return fallback, "Last Close"
 
 def analyze_dataframe(df: pd.DataFrame, live_price: float):
     df = df.copy()
@@ -197,7 +246,7 @@ def analyze_dataframe(df: pd.DataFrame, live_price: float):
         "pattern": pattern
     }
 
-def render_chart_image(info: dict, plan: dict, tf_title="Daily"):
+def render_chart_image(info: dict, plan: dict, tf_title="Daily + Live"):
     df = plan["df"].tail(80).reset_index(drop=True)
     fig, ax = plt.subplots(figsize=(10, 5.2), dpi=140)
     fig.patch.set_facecolor("#0f172a")
@@ -246,7 +295,7 @@ def send_telegram_analysis(chat_id: str, raw_symbol: str):
     print(f"Analyzing {info['display']} for chat {chat_id}...", flush=True)
     requests.post(f"{TG_API}/sendChatAction", json={"chat_id": chat_id, "action": "upload_photo"}, timeout=5)
 
-    df_daily, live_price, session_tag, full_name = fetch_yahoo_candles(info["yahoo"], interval="1d", rng="6mo")
+    df_daily, meta_daily, full_name = fetch_yahoo_candles(info["yahoo"], interval="1d", rng="6mo")
     if df_daily is None:
         requests.post(f"{TG_API}/sendMessage", json={
             "chat_id": chat_id,
@@ -255,11 +304,7 @@ def send_telegram_analysis(chat_id: str, raw_symbol: str):
         })
         return
 
-    if info["market"] == "US" and session_tag == "Market Live":
-        fh_p = fetch_finnhub_quote(info["display"])
-        if fh_p:
-            live_price = fh_p
-
+    live_price, session_tag = get_true_live_price(info, df_daily, meta_daily)
     plan = analyze_dataframe(df_daily, live_price)
     chart_buf = render_chart_image(info, plan, tf_title="Daily + Pre/Post")
 
@@ -281,7 +326,7 @@ def send_telegram_analysis(chat_id: str, raw_symbol: str):
     caption = (
         f"📊 <b>التحليل الفني: {esc_html(full_name)} ({esc_html(info['display'])})</b>\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"💵 <b>السعر الحالي ({esc_html(session_tag)}):</b> <code>{fmt_price(plan['price'])} {cur}</code>\n"
+        f"💵 <b>السعر الحالي [{esc_html(session_tag)}]:</b> <code>{fmt_price(plan['price'])} {cur}</code>\n"
         f"📐 <b>الحالة الفنية:</b> {esc_html(plan['pattern'])}\n\n"
         f"🟢 <b>منطقة الدخول / الدعم (Demand):</b>\n"
         f"   • الدعم الأول: <code>{fmt_price(plan['sup1'])} {cur}</code>\n"
@@ -316,7 +361,7 @@ def run_bot_polling():
         try:
             r_msg = requests.post(f"{TG_API}/sendMessage", json={
                 "chat_id": ALLOWED_CHAT_ID,
-                "text": "✅ البوت متصل وجاهز! أرسل أي رمز سهم (مثل MEDS أو /MEDS أو 2222) للتحليل الفوري."
+                "text": "✅ البوت متصل وجاهز بالسعر اللحظي (Pre-Market / Live / After-Hours)!"
             }, timeout=8).json()
             print("Startup notify:", r_msg, flush=True)
         except Exception as e:
@@ -358,7 +403,7 @@ def run_bot_polling():
                 if text in ("/start", "/help"):
                     requests.post(f"{TG_API}/sendMessage", json={
                         "chat_id": chat_id,
-                        "text": "أهلاً بك! 👋 أرسل أي رمز سهم (مثل MEDS أو /MEDS أو 2222 أو GOLD) وسأرسل لك الشارت والتحليل فوراً."
+                        "text": "أهلاً بك! 👋 أرسل أي رمز سهم (مثل MEDS أو NAMI أو 2222 أو GOLD) وسأرسل لك السعر اللحظي المباشر والشارت والتحليل فوراً."
                     })
                 elif len(text) <= 20:
                     send_telegram_analysis(chat_id, text)
