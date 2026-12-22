@@ -5,6 +5,8 @@ import time
 import urllib.parse
 from datetime import datetime, timezone
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 import pandas as pd
 import numpy as np
 import matplotlib
@@ -17,6 +19,21 @@ FINNHUB_API_KEY = os.environ.get("FINNHUB_API_KEY", "").strip()
 TWELVE_API_KEY = os.environ.get("TWELVE_API_KEY", "").strip()
 
 TG_API = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}"
+
+def create_resilient_session():
+    session = requests.Session()
+    retry = Retry(
+        total=4,
+        backoff_factor=1.2,
+        status_forcelist=[429, 500, 502, 503, 504],
+        allowed_methods=["GET", "POST"]
+    )
+    adapter = HTTPAdapter(max_retries=retry)
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+    return session
+
+HTTP = create_resilient_session()
 
 KNOWN_CRYPTOS = {
     'BTC','ETH','SOL','XRP','BNB','ADA','DOGE','AVAX','TRX','DOT','LINK','MATIC','POL',
@@ -80,7 +97,7 @@ def fetch_yahoo_candles(yahoo_sym: str, interval="1d", rng="1y"):
         url = (f"https://{host}.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(yahoo_sym)}"
                f"?range={rng}&interval={interval}&includePrePost=true&_={int(time.time())}")
         try:
-            r = requests.get(url, headers=headers, timeout=12)
+            r = HTTP.get(url, headers=headers, timeout=12)
             if r.status_code != 200:
                 continue
             data = r.json()
@@ -113,7 +130,7 @@ def fetch_twelve_live(symbol: str):
         return None
     try:
         url = f"https://api.twelvedata.com/price?symbol={urllib.parse.quote(symbol)}&prepost=true&apikey={TWELVE_API_KEY}"
-        r = requests.get(url, timeout=6).json()
+        r = HTTP.get(url, timeout=6).json()
         if "price" in r:
             return float(r["price"])
     except Exception:
@@ -184,7 +201,7 @@ def analyze_dataframe(df_daily: pd.DataFrame, df_hourly: pd.DataFrame, live_pric
 
     pivot_lows, pivot_highs = [], []
 
-    # 1. استخراج القمم والقيعان القريبة من فاصل الساعة (1h)
+    # 1. القمم والقيعان القريبة من فاصل الساعة (1h)
     if df_hourly is not None and len(df_hourly) >= 10:
         h_recent = df_hourly.tail(120).reset_index(drop=True)
         for i in range(2, len(h_recent) - 2):
@@ -194,7 +211,7 @@ def analyze_dataframe(df_daily: pd.DataFrame, df_hourly: pd.DataFrame, live_pric
             if h_recent["high"].iloc[i] == win["high"].max():
                 pivot_highs.append(float(h_recent["high"].iloc[i]))
 
-    # 2. دمج القمم والقيعان الرئيسية من الفاصل اليومي (1d)
+    # 2. القمم والقيعان الرئيسية من الفاصل اليومي (1d)
     for i in range(2, len(df) - 2):
         win = df.iloc[i-2:i+3]
         if df["low"].iloc[i] == win["low"].min():
@@ -202,7 +219,7 @@ def analyze_dataframe(df_daily: pd.DataFrame, df_hourly: pd.DataFrame, live_pric
         if df["high"].iloc[i] == win["high"].max():
             pivot_highs.append(float(df["high"].iloc[i]))
 
-    # 3. استخراج القاع الرئيسي التاريخي (قاع الـ 52 أسبوعاً) صراحةً
+    # 3. القاع الرئيسي التاريخي (قاع الـ 52 أسبوعاً)
     hist_min = float(df["low"].iloc[:-1].min()) if len(df) > 1 else float(df["low"].min())
     w52_low = meta_daily.get("fiftyTwoWeekLow")
     major_low = float(w52_low) if (w52_low and float(w52_low) > 0) else hist_min
@@ -220,7 +237,7 @@ def analyze_dataframe(df_daily: pd.DataFrame, df_hourly: pd.DataFrame, live_pric
     demand = pick_zones(sorted([x for x in pivot_lows if x < live_price * 0.985], reverse=True))
     supply = pick_zones(sorted([x for x in pivot_highs if x > live_price * 1.015]))
 
-    # تحديد الـ 3 دعوم + القاع الرئيسي
+    # 3 دعوم متدرجة + القاع الرئيسي التاريخي
     sup1 = demand[0] if len(demand) >= 1 else round(live_price - atr_d * 0.6, 4)
     sup2 = demand[1] if len(demand) >= 2 else round(sup1 - atr_d * 0.8, 4)
 
@@ -234,7 +251,6 @@ def analyze_dataframe(df_daily: pd.DataFrame, df_hourly: pd.DataFrame, live_pric
         sup3 = round(max(sup2 - atr_d * 1.0, major_low), 4)
         sup3_label = "دعم ممتد"
 
-    # التأكد من ظهور القاع الرئيسي دائماً حتى لو كان هناك 3 دعوم فوقه
     show_separate_major = major_low < sup3 * 0.97
 
     # الأهداف المتدرجة
@@ -298,7 +314,6 @@ def render_chart_image(info: dict, plan: dict, tf_title="Daily + Live"):
         body_h = max(abs(row["close"] - row["open"]), plan["atr"] * 0.03)
         ax.bar(i, body_h, bottom=body_bottom, width=0.62, color=color, edgecolor=color)
 
-    # رسم الدعوم الثلاثة + القاع الرئيسي على الشارت
     for idx, d in enumerate(plan["demand"][:3]):
         lbl = f" Support 3: {fmt_price(d)}" if idx == 2 else f" Demand {idx+1}: {fmt_price(d)}"
         ls = "-." if idx == 2 else "-"
@@ -335,15 +350,18 @@ def render_chart_image(info: dict, plan: dict, tf_title="Daily + Live"):
 def send_telegram_analysis(chat_id: str, raw_symbol: str):
     info = resolve_symbol(raw_symbol)
     print(f"Analyzing {info['display']} for chat {chat_id}...", flush=True)
-    requests.post(f"{TG_API}/sendChatAction", json={"chat_id": chat_id, "action": "upload_photo"}, timeout=5)
+    try:
+        HTTP.post(f"{TG_API}/sendChatAction", json={"chat_id": chat_id, "action": "upload_photo"}, timeout=5)
+    except Exception:
+        pass
 
     df_daily, meta_daily, full_name = fetch_yahoo_candles(info["yahoo"], interval="1d", rng="1y")
     if df_daily is None:
-        requests.post(f"{TG_API}/sendMessage", json={
+        HTTP.post(f"{TG_API}/sendMessage", json={
             "chat_id": chat_id,
             "text": f"⚠️ تعذر جلب بيانات الرمز <b>{esc_html(info['display'])}</b> حالياً. تأكد من صحة الرمز.",
             "parse_mode": "HTML"
-        })
+        }, timeout=10)
         return
 
     df_hourly, _, _ = fetch_yahoo_candles(info["yahoo"], interval="1h", rng="1mo")
@@ -393,27 +411,34 @@ def send_telegram_analysis(chat_id: str, raw_symbol: str):
         f"{links}"
     )
 
-    resp = requests.post(
+    resp = HTTP.post(
         f"{TG_API}/sendPhoto",
         data={"chat_id": chat_id, "caption": caption, "parse_mode": "HTML"},
         files={"photo": ("chart.png", chart_buf, "image/png")},
-        timeout=20
+        timeout=25
     )
     print("sendPhoto status:", resp.status_code, resp.text[:150], flush=True)
 
 def run_bot_polling():
-    me = requests.get(f"{TG_API}/getMe", timeout=10).json()
-    print("Bot info:", me, flush=True)
-
-    wh = requests.get(f"{TG_API}/deleteWebhook", params={"drop_pending_updates": False}, timeout=10).json()
-    print("deleteWebhook:", wh, flush=True)
+    global HTTP
+    for attempt in range(10):
+        try:
+            HTTP = create_resilient_session()
+            me = HTTP.get(f"{TG_API}/getMe", timeout=12).json()
+            print("Bot info:", me, flush=True)
+            wh = HTTP.get(f"{TG_API}/deleteWebhook", params={"drop_pending_updates": False}, timeout=12).json()
+            print("deleteWebhook:", wh, flush=True)
+            break
+        except Exception as e:
+            print(f"Init attempt {attempt+1} failed: {e}", flush=True)
+            time.sleep(3)
 
     if ALLOWED_CHAT_ID:
         try:
-            r_msg = requests.post(f"{TG_API}/sendMessage", json={
+            r_msg = HTTP.post(f"{TG_API}/sendMessage", json={
                 "chat_id": ALLOWED_CHAT_ID,
-                "text": "✅ البوت متصل وجاهز بالتحديث الكامل (3 دعوم + القاع الرئيسي التاريخي + السعر اللحظي)!"
-            }, timeout=8).json()
+                "text": "✅ البوت متصل ويعمل الآن بشكل مستمر (3 دعوم + القاع الرئيسي التاريخي + السعر اللحظي)!"
+            }, timeout=10).json()
             print("Startup notify:", r_msg, flush=True)
         except Exception as e:
             print("Startup notify failed:", e, flush=True)
@@ -421,7 +446,7 @@ def run_bot_polling():
     offset = 0
     while True:
         try:
-            r = requests.get(f"{TG_API}/getUpdates", params={"offset": offset, "timeout": 20}, timeout=25).json()
+            r = HTTP.get(f"{TG_API}/getUpdates", params={"offset": offset, "timeout": 20}, timeout=25).json()
             if not r.get("ok"):
                 print("getUpdates error:", r, flush=True)
                 time.sleep(5)
@@ -444,22 +469,23 @@ def run_bot_polling():
                 print(f"Received from {chat_id}: {text}", flush=True)
 
                 if text == "/id":
-                    requests.post(f"{TG_API}/sendMessage", json={
+                    HTTP.post(f"{TG_API}/sendMessage", json={
                         "chat_id": chat_id,
                         "text": f"🆔 رقم المحادثة (CHAT_ID) الخاص بك هو:\n<code>{chat_id}</code>",
                         "parse_mode": "HTML"
-                    })
+                    }, timeout=10)
                     continue
 
                 if text in ("/start", "/help"):
-                    requests.post(f"{TG_API}/sendMessage", json={
+                    HTTP.post(f"{TG_API}/sendMessage", json={
                         "chat_id": chat_id,
                         "text": "أهلاً بك! 👋 أرسل أي رمز سهم (مثل OPTT أو MEDS أو 2222 أو GOLD) وسأرسل لك السعر اللحظي المباشر والشارت والتحليل فوراً."
-                    })
+                    }, timeout=10)
                 elif len(text) <= 20:
                     send_telegram_analysis(chat_id, text)
         except Exception as e:
-            print("Polling error:", e, flush=True)
+            print("Polling connection reset (retrying in 3s):", e, flush=True)
+            HTTP = create_resilient_session()
             time.sleep(3)
 
 if __name__ == "__main__":
