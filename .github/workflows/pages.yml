@@ -6,8 +6,13 @@ on:
   workflow_dispatch:
     inputs:
       symbol:
-        description: 'الرمز (مثال: DGNX أو ONDS أو 2200 أو SPX)'
+        description: 'أدخل أي رمز سهم اختياري (مثال: NAMI أو 2222 أو GOLD) أو اتركه فارغاً'
         required: false
+        type: string
+      run_bot_minutes:
+        description: 'مدة تشغيل بوت تيليغرام بالدقائق (الافتراضي: 45 دقيقة)'
+        required: false
+        default: '45'
         type: string
 
 permissions:
@@ -27,13 +32,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Python dependencies
+        run: |
+          pip install --quiet requests pandas numpy matplotlib
+
       - uses: actions/cache@v4
         with:
           path: data
           key: data-${{ github.run_id }}
           restore-keys: data-
 
-      - shell: python
+      - name: Fetch Custom Symbol (If Provided) & Build Site
+        shell: python
         env:
           SYMBOL: ${{ inputs.symbol }}
         run: |
@@ -46,11 +60,10 @@ jobs:
                   os.remove('data/' + f)
 
           alias = {'TASI': '^TASI.SR', 'SPX': '^GSPC', 'NDX': '^NDX', 'DJI': '^DJI', 'VIX': '^VIX'}
-          defaults = ['DGNX', 'GRRR', 'ONDS', 'TASI', '2222', '1120', 'SPX', 'NDX']
           inputs = [x for x in re.split(r'[\s,،]+', os.environ.get('SYMBOL', '').upper()) if x]
 
           symbols = []
-          for x in inputs + defaults:
+          for x in inputs:
               x = x.split(':')[-1]
               if not x:
                   continue
@@ -65,7 +78,7 @@ jobs:
           def fetch(job):
               sym, interval, rng = job
               url = (f'https://query1.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(sym)}'
-                     f'?range={rng}&interval={interval}&includePrePost=false')
+                     f'?range={rng}&interval={interval}&includePrePost=true')
               for attempt in range(3):
                   try:
                       host = 'query1' if attempt % 2 == 0 else 'query2'
@@ -84,10 +97,13 @@ jobs:
                           continue
                       return 0
 
-          jobs = [(s, i, r) for s in symbols for i, r in (('1d', '1y'), ('1h', '1mo'), ('15m', '5d'))]
-          with ThreadPoolExecutor(4) as pool:
-              saved = sum(pool.map(fetch, jobs))
-          print('saved', saved)
+          if symbols:
+              jobs = [(s, i, r) for s in symbols for i, r in (('1d', '1y'), ('1h', '1mo'), ('15m', '5d'))]
+              with ThreadPoolExecutor(4) as pool:
+                  saved = sum(pool.map(fetch, jobs))
+              print('saved', saved)
+          else:
+              print('No symbol preset; ready for any dynamic symbol.')
 
           shutil.rmtree('_site', ignore_errors=True)
           os.makedirs('_site/data', exist_ok=True)
@@ -105,3 +121,20 @@ jobs:
           retention-days: 1
 
       - uses: actions/deploy-pages@v4
+
+      - name: Run Telegram Analysis Bot
+        if: ${{ env.TELEGRAM_BOT_TOKEN != '' }}
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          FINNHUB_API_KEY: ${{ secrets.FINNHUB_API_KEY }}
+          TWELVE_API_KEY: ${{ secrets.TWELVE_API_KEY }}
+          RUN_MINUTES: ${{ inputs.run_bot_minutes || '45' }}
+        run: |
+          if [ -f "bot.py" ]; then
+            MINS=${RUN_MINUTES:-45}
+            echo "Starting Telegram Bot for ${MINS} minutes..."
+            timeout "${MINS}m" python bot.py || true
+          else
+            echo "bot.py not found, skipping bot step."
+          fi
