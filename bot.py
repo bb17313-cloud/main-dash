@@ -306,36 +306,45 @@ def send_telegram_analysis(chat_id: str, raw_symbol: str):
     print("sendPhoto status:", resp.status_code, resp.text[:150], flush=True)
 
 def run_bot_polling():
-    # مسح أي Webhook سابق قد يمنع استقبال الرسائل
+    me = requests.get(f"{TG_API}/getMe", timeout=10).json()
+    print("Bot info:", me, flush=True)
+
     wh = requests.get(f"{TG_API}/deleteWebhook", params={"drop_pending_updates": False}, timeout=10).json()
     print("deleteWebhook:", wh, flush=True)
 
-    # إرسال إشعار جاهزية إذا كان CHAT_ID مضبوطاً
     if ALLOWED_CHAT_ID:
         try:
-            requests.post(f"{TG_API}/sendMessage", json={
+            r_msg = requests.post(f"{TG_API}/sendMessage", json={
                 "chat_id": ALLOWED_CHAT_ID,
-                "text": "✅ البوت متصل وجاهز الآن! أرسل أي رمز سهم (مثل MEDS أو NAMI أو 2222) للتحليل الفوري."
-            }, timeout=8)
+                "text": "✅ البوت متصل وجاهز! أرسل أي رمز سهم (مثل MEDS أو /MEDS أو 2222) للتحليل الفوري."
+            }, timeout=8).json()
+            print("Startup notify:", r_msg, flush=True)
         except Exception as e:
             print("Startup notify failed:", e, flush=True)
 
     offset = 0
     while True:
         try:
-            r = requests.get(f"{TG_API}/getUpdates", params={"offset": offset, "timeout": 25}, timeout=30).json()
+            r = requests.get(f"{TG_API}/getUpdates", params={"offset": offset, "timeout": 20}, timeout=25).json()
             if not r.get("ok"):
                 print("getUpdates error:", r, flush=True)
                 time.sleep(5)
                 continue
 
-            for upd in r.get("result", []):
+            updates = r.get("result", [])
+            if updates:
+                print(f"Got {len(updates)} update(s)!", flush=True)
+
+            for upd in updates:
                 offset = upd["update_id"] + 1
                 msg = upd.get("message") or upd.get("channel_post") or upd.get("edited_message")
                 if not msg or "text" not in msg:
                     continue
                 chat_id = str(msg["chat"]["id"])
                 text = msg["text"].strip()
+                if "@" in text:
+                    text = text.split("@")[0].strip()
+
                 print(f"Received from {chat_id}: {text}", flush=True)
 
                 if text == "/id":
@@ -349,7 +358,7 @@ def run_bot_polling():
                 if text in ("/start", "/help"):
                     requests.post(f"{TG_API}/sendMessage", json={
                         "chat_id": chat_id,
-                        "text": "أهلاً بك! 👋 أرسل أي رمز سهم (مثل MEDS أو NAMI أو 2222 أو GOLD أو BTC) وسأرسل لك الشارت والتحليل ومناطق العرض والطلب والأهداف فوراً."
+                        "text": "أهلاً بك! 👋 أرسل أي رمز سهم (مثل MEDS أو /MEDS أو 2222 أو GOLD) وسأرسل لك الشارت والتحليل فوراً."
                     })
                 elif len(text) <= 20:
                     send_telegram_analysis(chat_id, text)
