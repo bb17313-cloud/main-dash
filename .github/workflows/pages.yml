@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       symbol:
-        description: 'أدخل أي رمز سهم اختياري (مثال: NAMI أو 2222 أو GOLD) أو اتركه فارغاً'
+        description: 'أدخل أي رمز سهم اختياري (مثال: MEDS أو NAMI أو 2222) أو اتركه فارغاً'
         required: false
         type: string
       run_bot_minutes:
@@ -123,7 +123,7 @@ jobs:
       - uses: actions/deploy-pages@v4
 
       - name: Run Telegram Analysis Bot
-        if: ${{ env.TELEGRAM_BOT_TOKEN != '' }}
+        if: hashFiles('bot.py') != ''
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
@@ -131,10 +131,10 @@ jobs:
           TWELVE_API_KEY: ${{ secrets.TWELVE_API_KEY }}
           RUN_MINUTES: ${{ inputs.run_bot_minutes || '45' }}
         run: |
-          if [ -f "bot.py" ]; then
-            MINS=${RUN_MINUTES:-45}
-            echo "Starting Telegram Bot for ${MINS} minutes..."
-            timeout "${MINS}m" python bot.py || true
-          else
-            echo "bot.py not found, skipping bot step."
+          if [ -z "$TELEGRAM_BOT_TOKEN" ]; then
+            echo "TELEGRAM_BOT_TOKEN secret is empty! Add it in Settings -> Secrets -> Actions."
+            exit 0
           fi
+          MINS=${RUN_MINUTES:-45}
+          echo "Starting Telegram Bot for ${MINS} minutes..."
+          timeout "${MINS}m" python bot.py || true
