@@ -115,12 +115,14 @@ jobs:
       - run: tar -cvf artifact.tar -C _site .
 
       - uses: actions/upload-artifact@v4
+        continue-on-error: true
         with:
           name: github-pages
           path: artifact.tar
           retention-days: 1
 
       - uses: actions/deploy-pages@v4
+        continue-on-error: true
 
       - name: Run Analysis Bot
         if: hashFiles('bot.py') != ''
