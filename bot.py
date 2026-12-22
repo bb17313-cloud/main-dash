@@ -9,13 +9,9 @@ import numpy as np
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
-import matplotlib.dates as mdates
 
-# ==============================================================================
-# الإعدادات من متغيرات البيئة (GitHub Secrets أو .env)
-# ==============================================================================
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
-ALLOWED_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()  # اختياري لحصر البوت بك
+ALLOWED_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 FINNHUB_API_KEY = os.environ.get("FINNHUB_API_KEY", "").strip()
 TWELVE_API_KEY = os.environ.get("TWELVE_API_KEY", "").strip()
 
@@ -74,9 +70,9 @@ def fmt_price(v):
         return f"{v:.4f}"
     return f"{v:.2f}"
 
-# ==============================================================================
-# جلب البيانات (Yahoo مع Pre/Post + Finnhub + Twelve Data)
-# ==============================================================================
+def esc_html(text: str):
+    return str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
 def fetch_yahoo_candles(yahoo_sym: str, interval="1d", rng="6mo"):
     headers = {"User-Agent": "Mozilla/5.0"}
     for host in ("query1", "query2"):
@@ -124,16 +120,12 @@ def fetch_finnhub_quote(symbol: str):
         pass
     return None
 
-# ==============================================================================
-# التحليل الفني: مناطق العرض والطلب + الأهداف + الوقف + النماذج + RSI & MACD
-# ==============================================================================
 def analyze_dataframe(df: pd.DataFrame, live_price: float):
     df = df.copy()
     df.iloc[-1, df.columns.get_loc("close")] = live_price
     df.iloc[-1, df.columns.get_loc("high")] = max(df["high"].iloc[-1], live_price)
     df.iloc[-1, df.columns.get_loc("low")] = min(df["low"].iloc[-1], live_price)
 
-    # ATR
     high_low = df["high"] - df["low"]
     high_close = (df["high"] - df["close"].shift()).abs()
     low_close = (df["low"] - df["close"].shift()).abs()
@@ -143,7 +135,6 @@ def analyze_dataframe(df: pd.DataFrame, live_price: float):
         atr = live_price * 0.03
     band = atr * 0.25
 
-    # Pivots
     pivot_lows, pivot_highs = [], []
     for i in range(2, len(df) - 2):
         win = df.iloc[i-2:i+3]
@@ -179,7 +170,6 @@ def analyze_dataframe(df: pd.DataFrame, live_price: float):
     sl1 = max((demand[0] - band if demand else live_price - atr) - atr * 0.15, live_price * 0.85)
     sl2 = max((demand[1] - band if len(demand) > 1 else sl1 - atr * 0.8) - atr * 0.2, sl1 * 0.94)
 
-    # RSI (14)
     delta = df["close"].diff()
     gain = delta.clip(lower=0).rolling(14).mean()
     loss = (-delta.clip(upper=0)).rolling(14).mean()
@@ -188,14 +178,12 @@ def analyze_dataframe(df: pd.DataFrame, live_price: float):
     if pd.isna(rsi):
         rsi = 50.0
 
-    # MACD (12, 26, 9)
     ema12 = df["close"].ewm(span=12, adjust=False).mean()
     ema26 = df["close"].ewm(span=26, adjust=False).mean()
     macd_line = ema12 - ema26
     sig_line = macd_line.ewm(span=9, adjust=False).mean()
     macd_bull = float(macd_line.iloc[-1]) > float(sig_line.iloc[-1])
 
-    # كشف الاختراق أو القاع/القمة
     prev_high = float(df["high"].iloc[-25:-2].max()) if len(df) > 25 else float(df["high"].iloc[:-1].max())
     pattern = "اختراق مقاومة (Breakout) 🚀" if live_price > prev_high else "تجميع / حركة داخل النطاق 📊"
 
@@ -209,9 +197,6 @@ def analyze_dataframe(df: pd.DataFrame, live_price: float):
         "pattern": pattern
     }
 
-# ==============================================================================
-# رسم صورة الشارت الاحترافية لإرسالها في تيليغرام
-# ==============================================================================
 def render_chart_image(info: dict, plan: dict, tf_title="Daily"):
     df = plan["df"].tail(80).reset_index(drop=True)
     fig, ax = plt.subplots(figsize=(10, 5.2), dpi=140)
@@ -225,12 +210,10 @@ def render_chart_image(info: dict, plan: dict, tf_title="Daily"):
         body_h = max(abs(row["close"] - row["open"]), plan["atr"] * 0.03)
         ax.bar(i, body_h, bottom=body_bottom, width=0.62, color=color, edgecolor=color)
 
-    # رسم مناطق الطلب (خضراء)
     for idx, d in enumerate(plan["demand"][:2]):
         ax.axhline(d, color="#10b981", linestyle="-", linewidth=1.4, alpha=0.9)
         ax.text(1, d, f" Demand {idx+1}: {fmt_price(d)}", color="#10b981", fontsize=8.5, va="bottom", fontweight="bold")
 
-    # رسم مناطق العرض / الأهداف (حمراء/سماوية)
     if plan["supply"]:
         for idx, s in enumerate(plan["supply"][:2]):
             ax.axhline(s, color="#ef4444", linestyle="-", linewidth=1.4, alpha=0.9)
@@ -240,11 +223,9 @@ def render_chart_image(info: dict, plan: dict, tf_title="Daily"):
             ax.axhline(t, color="#38bdf8", linestyle="--", linewidth=1.3, alpha=0.9)
             ax.text(1, t, f" Target {idx+1}: {fmt_price(t)}", color="#38bdf8", fontsize=8.5, va="bottom", fontweight="bold")
 
-    # رسم وقف الخسارة
     ax.axhline(plan["sl1"], color="#f59e0b", linestyle=":", linewidth=1.4)
     ax.text(len(df) - 1, plan["sl1"], f"SL1: {fmt_price(plan['sl1'])} ", color="#f59e0b", fontsize=8.5, ha="right", va="top", fontweight="bold")
 
-    # السعر الحالي
     ax.axhline(plan["price"], color="#ffffff", linestyle="--", linewidth=1.0, alpha=0.7)
     ax.set_title(f"{info['display']} ({tf_title}) | Live: {fmt_price(plan['price'])} {info['currency']}", color="#f8fafc", fontsize=12, fontweight="bold", pad=10)
 
@@ -260,24 +241,20 @@ def render_chart_image(info: dict, plan: dict, tf_title="Daily"):
     buf.seek(0)
     return buf
 
-# ==============================================================================
-# إرسال الرسائل والصور لتيليغرام واستقبال الأوامر
-# ==============================================================================
 def send_telegram_analysis(chat_id: str, raw_symbol: str):
     info = resolve_symbol(raw_symbol)
+    print(f"Analyzing {info['display']} for chat {chat_id}...", flush=True)
     requests.post(f"{TG_API}/sendChatAction", json={"chat_id": chat_id, "action": "upload_photo"}, timeout=5)
 
-    # جلب اليومي + 15 دقيقة مع شمول البري ماركت
     df_daily, live_price, session_tag, full_name = fetch_yahoo_candles(info["yahoo"], interval="1d", rng="6mo")
     if df_daily is None:
         requests.post(f"{TG_API}/sendMessage", json={
             "chat_id": chat_id,
-            "text": f"⚠️ تعذر جلب بيانات الرمز *{info['display']}* حالياً. تأكد من صحة الرمز.",
-            "parse_mode": "Markdown"
+            "text": f"⚠️ تعذر جلب بيانات الرمز <b>{esc_html(info['display'])}</b> حالياً. تأكد من صحة الرمز.",
+            "parse_mode": "HTML"
         })
         return
 
-    # إذا كان السوق الأمريكي مفتوحاً رسمياً وكان Finnhub أحدث
     if info["market"] == "US" and session_tag == "Market Live":
         fh_p = fetch_finnhub_quote(info["display"])
         if fh_p:
@@ -286,71 +263,98 @@ def send_telegram_analysis(chat_id: str, raw_symbol: str):
     plan = analyze_dataframe(df_daily, live_price)
     chart_buf = render_chart_image(info, plan, tf_title="Daily + Pre/Post")
 
-    cur = info["currency"]
+    cur = esc_html(info["currency"])
     rsi_status = "تشبع شرائي 🔥" if plan["rsi"] >= 70 else ("تشبع بيعي 🧊" if plan["rsi"] <= 30 else "متوازن ⚖️")
     macd_status = "إيجابي صاعد 🟢" if plan["macd_bull"] else "سلبي هابط 🔴"
 
-    links = f"🔗 [TradingView](https://www.tradingview.com/chart/?symbol={urllib.parse.quote(info['tv'])})"
+    tv_url = f"https://www.tradingview.com/chart/?symbol={urllib.parse.quote(info['tv'])}"
+    links = f'🔗 <a href="{tv_url}">TradingView</a>'
     if info["market"] == "US":
         s_low = info["display"].lower()
         s_up = info["display"].upper()
         links += (
-            f" | [ChartExchange](https://chartexchange.com/symbol/nasdaq-{s_low}/)"
-            f" | [Borrow Fee](https://chartexchange.com/symbol/nasdaq-{s_low}/borrow-fee/)"
-            f" | [Dilution](https://dilutiontracker.com/app/search/{s_up})"
+            f' | <a href="https://chartexchange.com/symbol/nasdaq-{s_low}/">ChartExchange</a>'
+            f' | <a href="https://chartexchange.com/symbol/nasdaq-{s_low}/borrow-fee/">Borrow Fee</a>'
+            f' | <a href="https://dilutiontracker.com/app/search/{s_up}">Dilution</a>'
         )
 
     caption = (
-        f"📊 *التحليل الفني: {full_name} ({info['display']})*\n"
+        f"📊 <b>التحليل الفني: {esc_html(full_name)} ({esc_html(info['display'])})</b>\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"💵 *السعر الحالي ({session_tag}):* `{fmt_price(plan['price'])} {cur}`\n"
-        f"📐 *الحالة الفنية:* {plan['pattern']}\n\n"
-        f"🟢 *منطقة الدخول / الدعم (Demand):*\n"
-        f"   • الدعم الأول: `{fmt_price(plan['sup1'])} {cur}`\n"
-        f"   • الدعم الثاني: `{fmt_price(plan['sup2'])} {cur}`\n\n"
-        f"🎯 *الأهداف السعرية (Targets):*\n"
-        f"   • الهدف الأول (T1): `{fmt_price(plan['t1'])} {cur}`\n"
-        f"   • الهدف الثاني (T2): `{fmt_price(plan['t2'])} {cur}`\n"
-        f"   • الهدف الثالث (T3): `{fmt_price(plan['t3'])} {cur}`\n\n"
-        f"🛑 *إدارة المخاطر (Stop Loss):*\n"
-        f"   • وقف أول (SL1): `{fmt_price(plan['sl1'])} {cur}`\n"
-        f"   • وقف ثاني (SL2): `{fmt_price(plan['sl2'])} {cur}`\n\n"
-        f"📈 *المؤشرات:* RSI `{plan['rsi']:.1f}` ({rsi_status}) | MACD: {macd_status}\n"
+        f"💵 <b>السعر الحالي ({esc_html(session_tag)}):</b> <code>{fmt_price(plan['price'])} {cur}</code>\n"
+        f"📐 <b>الحالة الفنية:</b> {esc_html(plan['pattern'])}\n\n"
+        f"🟢 <b>منطقة الدخول / الدعم (Demand):</b>\n"
+        f"   • الدعم الأول: <code>{fmt_price(plan['sup1'])} {cur}</code>\n"
+        f"   • الدعم الثاني: <code>{fmt_price(plan['sup2'])} {cur}</code>\n\n"
+        f"🎯 <b>الأهداف السعرية (Targets):</b>\n"
+        f"   • الهدف الأول (T1): <code>{fmt_price(plan['t1'])} {cur}</code>\n"
+        f"   • الهدف الثاني (T2): <code>{fmt_price(plan['t2'])} {cur}</code>\n"
+        f"   • الهدف الثالث (T3): <code>{fmt_price(plan['t3'])} {cur}</code>\n\n"
+        f"🛑 <b>إدارة المخاطر (Stop Loss):</b>\n"
+        f"   • وقف أول (SL1): <code>{fmt_price(plan['sl1'])} {cur}</code>\n"
+        f"   • وقف ثاني (SL2): <code>{fmt_price(plan['sl2'])} {cur}</code>\n\n"
+        f"📈 <b>المؤشرات:</b> RSI <code>{plan['rsi']:.1f}</code> ({rsi_status}) | MACD: {macd_status}\n"
         f"{links}"
     )
 
-    requests.post(
+    resp = requests.post(
         f"{TG_API}/sendPhoto",
-        data={"chat_id": chat_id, "caption": caption, "parse_mode": "Markdown"},
+        data={"chat_id": chat_id, "caption": caption, "parse_mode": "HTML"},
         files={"photo": ("chart.png", chart_buf, "image/png")},
         timeout=20
     )
+    print("sendPhoto status:", resp.status_code, resp.text[:150], flush=True)
 
 def run_bot_polling():
-    print("🤖 Telegram Analysis Bot is running...")
+    # مسح أي Webhook سابق قد يمنع استقبال الرسائل
+    wh = requests.get(f"{TG_API}/deleteWebhook", params={"drop_pending_updates": False}, timeout=10).json()
+    print("deleteWebhook:", wh, flush=True)
+
+    # إرسال إشعار جاهزية إذا كان CHAT_ID مضبوطاً
+    if ALLOWED_CHAT_ID:
+        try:
+            requests.post(f"{TG_API}/sendMessage", json={
+                "chat_id": ALLOWED_CHAT_ID,
+                "text": "✅ البوت متصل وجاهز الآن! أرسل أي رمز سهم (مثل MEDS أو NAMI أو 2222) للتحليل الفوري."
+            }, timeout=8)
+        except Exception as e:
+            print("Startup notify failed:", e, flush=True)
+
     offset = 0
     while True:
         try:
-            r = requests.get(f"{TG_API}/getUpdates", params={"offset": offset, "timeout": 30}, timeout=35).json()
+            r = requests.get(f"{TG_API}/getUpdates", params={"offset": offset, "timeout": 25}, timeout=30).json()
+            if not r.get("ok"):
+                print("getUpdates error:", r, flush=True)
+                time.sleep(5)
+                continue
+
             for upd in r.get("result", []):
                 offset = upd["update_id"] + 1
-                msg = upd.get("message") or upd.get("channel_post")
+                msg = upd.get("message") or upd.get("channel_post") or upd.get("edited_message")
                 if not msg or "text" not in msg:
                     continue
                 chat_id = str(msg["chat"]["id"])
-                if ALLOWED_CHAT_ID and chat_id != ALLOWED_CHAT_ID:
-                    continue
                 text = msg["text"].strip()
+                print(f"Received from {chat_id}: {text}", flush=True)
+
+                if text == "/id":
+                    requests.post(f"{TG_API}/sendMessage", json={
+                        "chat_id": chat_id,
+                        "text": f"🆔 رقم المحادثة (CHAT_ID) الخاص بك هو:\n<code>{chat_id}</code>",
+                        "parse_mode": "HTML"
+                    })
+                    continue
+
                 if text in ("/start", "/help"):
                     requests.post(f"{TG_API}/sendMessage", json={
                         "chat_id": chat_id,
-                        "text": "أهلاً بك! 👋 أرسل أي رمز سهم (مثل `NAMI` أو `SMCI` أو `2222` أو `GOLD` أو `BTC`) وسأرسل لك الشارت والتحليل ومناطق العرض والطلب والأهداف فوراً.",
-                        "parse_mode": "Markdown"
+                        "text": "أهلاً بك! 👋 أرسل أي رمز سهم (مثل MEDS أو NAMI أو 2222 أو GOLD أو BTC) وسأرسل لك الشارت والتحليل ومناطق العرض والطلب والأهداف فوراً."
                     })
                 elif len(text) <= 20:
                     send_telegram_analysis(chat_id, text)
         except Exception as e:
-            print("Polling error:", e)
+            print("Polling error:", e, flush=True)
             time.sleep(3)
 
 if __name__ == "__main__":
