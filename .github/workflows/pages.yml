@@ -2,17 +2,17 @@ name: pages
 on:
   push:
   schedule:
-    - cron: '0 */3 * * 0-5'
+    - cron: '0 */5 * * *'
   workflow_dispatch:
     inputs:
       symbol:
-        description: 'أدخل أي رمز سهم اختياري (مثال: MEDS أو NAMI أو 2222) أو اتركه فارغاً'
+        description: 'أدخل أي رمز سهم اختياري (مثال: OPTT أو 2222) أو اتركه فارغاً'
         required: false
         type: string
       run_bot_minutes:
-        description: 'مدة تشغيل البوت بالدقائق (الافتراضي: 45 دقيقة)'
+        description: 'مدة تشغيل البوت بالدقائق (الافتراضي: 340 دقيقة = 5 ساعات و40 دقيقة)'
         required: false
-        default: '45'
+        default: '340'
         type: string
 
 permissions:
@@ -22,11 +22,12 @@ permissions:
 
 concurrency:
   group: pages
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   deploy:
     runs-on: ubuntu-latest
+    timeout-minutes: 355
     environment:
       name: github-pages
     steps:
@@ -38,7 +39,7 @@ jobs:
 
       - name: Install Python dependencies
         run: |
-          pip install --quiet requests pandas numpy matplotlib
+          pip install --quiet requests urllib3 pandas numpy matplotlib
 
       - uses: actions/cache@v4
         with:
@@ -124,7 +125,7 @@ jobs:
       - uses: actions/deploy-pages@v4
         continue-on-error: true
 
-      - name: Run Analysis Bot
+      - name: Run Analysis Bot (24/7 Continuous)
         if: hashFiles('bot.py') != ''
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
@@ -133,12 +134,12 @@ jobs:
           CHAT_ID: ${{ secrets.CHAT_ID }}
           FINNHUB_API_KEY: ${{ secrets.FINNHUB_API_KEY }}
           TWELVE_API_KEY: ${{ secrets.TWELVE_API_KEY }}
-          RUN_MINUTES: ${{ inputs.run_bot_minutes || '45' }}
+          RUN_MINUTES: ${{ inputs.run_bot_minutes || '340' }}
         run: |
           if [ -z "$BOT_TOKEN" ]; then
             echo "BOT_TOKEN secret is empty! Add it in Settings -> Secrets -> Actions."
             exit 0
           fi
-          MINS=${RUN_MINUTES:-45}
-          echo "Starting Bot for ${MINS} minutes..."
-          timeout "${MINS}m" python bot.py || true
+          MINS=${RUN_MINUTES:-340}
+          echo "Starting 24/7 Resilient Bot for ${MINS} minutes..."
+          timeout "${MINS}m" python -u bot.py || true
