@@ -158,7 +158,6 @@ def get_true_live_price(info: dict, df_daily: pd.DataFrame, meta_daily: dict):
     if candidates:
         candidates.sort(key=lambda x: x[0], reverse=True)
         best_ts, best_price, best_label = candidates[0]
-        # إذا كان هناك Twelve Data للسوق الأمريكي نتحقق منه
         if info["market"] == "US":
             td_p = fetch_twelve_live(info["display"])
             if td_p and td_p > 0:
@@ -169,22 +168,34 @@ def get_true_live_price(info: dict, df_daily: pd.DataFrame, meta_daily: dict):
     fallback = float(df_daily["close"].iloc[-1])
     return fallback, "Last Close"
 
-def analyze_dataframe(df: pd.DataFrame, live_price: float):
-    df = df.copy()
+def analyze_dataframe(df_daily: pd.DataFrame, df_hourly: pd.DataFrame, live_price: float):
+    df = df_daily.copy()
     df.iloc[-1, df.columns.get_loc("close")] = live_price
     df.iloc[-1, df.columns.get_loc("high")] = max(df["high"].iloc[-1], live_price)
     df.iloc[-1, df.columns.get_loc("low")] = min(df["low"].iloc[-1], live_price)
 
-    high_low = df["high"] - df["low"]
-    high_close = (df["high"] - df["close"].shift()).abs()
-    low_close = (df["low"] - df["close"].shift()).abs()
-    tr = pd.concat([high_low, high_close, low_close], axis=1).max(axis=1)
-    atr = float(tr.tail(14).mean()) if len(tr) >= 14 else live_price * 0.03
-    if pd.isna(atr) or atr <= 0:
-        atr = live_price * 0.03
-    band = atr * 0.25
+    tr_d = pd.concat([
+        df["high"] - df["low"],
+        (df["high"] - df["close"].shift()).abs(),
+        (df["low"] - df["close"].shift()).abs()
+    ], axis=1).max(axis=1)
+    atr_d = float(tr_d.tail(14).mean()) if len(tr_d) >= 14 else live_price * 0.04
+    if pd.isna(atr_d) or atr_d <= 0:
+        atr_d = live_price * 0.04
 
     pivot_lows, pivot_highs = [], []
+
+    # 1. استخراج القمم والقيعان القريبة من فاصل الساعة (1h) لدقة الدخول القريب
+    if df_hourly is not None and len(df_hourly) >= 10:
+        h_recent = df_hourly.tail(120).reset_index(drop=True)
+        for i in range(2, len(h_recent) - 2):
+            win = h_recent.iloc[i-2:i+3]
+            if h_recent["low"].iloc[i] == win["low"].min():
+                pivot_lows.append(float(h_recent["low"].iloc[i]))
+            if h_recent["high"].iloc[i] == win["high"].max():
+                pivot_highs.append(float(h_recent["high"].iloc[i]))
+
+    # 2. دمج القمم والقيعان الرئيسية من الفاصل اليومي (1d)
     for i in range(2, len(df) - 2):
         win = df.iloc[i-2:i+3]
         if df["low"].iloc[i] == win["low"].min():
@@ -192,33 +203,43 @@ def analyze_dataframe(df: pd.DataFrame, live_price: float):
         if df["high"].iloc[i] == win["high"].max():
             pivot_highs.append(float(df["high"].iloc[i]))
 
+    min_gap = max(atr_d * 0.35, live_price * 0.025)
+
     def pick_zones(levels):
         out = []
         for x in levels:
-            if all(abs(x - y) > band * 2 for y in out):
+            if all(abs(x - y) > min_gap for y in out):
                 out.append(x)
         return out[:3]
 
-    demand = pick_zones(sorted([x for x in pivot_lows if x < live_price], reverse=True))
-    supply = pick_zones(sorted([x for x in pivot_highs if x > live_price]))
+    # استبعاد المستويات القريبة جداً من السعر الحالي (< 1.5%)
+    demand = pick_zones(sorted([x for x in pivot_lows if x < live_price * 0.985], reverse=True))
+    supply = pick_zones(sorted([x for x in pivot_highs if x > live_price * 1.015]))
 
-    sup1 = demand[0] if len(demand) >= 1 else max(live_price - atr * 0.8, 0)
-    sup2 = demand[1] if len(demand) >= 2 else max(sup1 - atr * 1.2, 0)
+    # تحديد مناطق الدخول / الدعم
+    sup1 = demand[0] if len(demand) >= 1 else round(live_price - atr_d * 0.6, 4)
+    sup2 = demand[1] if len(demand) >= 2 else round(sup1 - atr_d * 0.8, 4)
 
-    if len(supply) > 0:
-        t1 = supply[0]
-        t2 = supply[1] if len(supply) > 1 else t1 + atr * 1.5
-        t3 = supply[2] if len(supply) > 2 else t1 + atr * 3.0
+    # تحديد الأهداف المتدرجة المنطقية
+    t1 = supply[0] if len(supply) >= 1 else round(live_price + atr_d * 1.2, 4)
+    t2 = supply[1] if len(supply) >= 2 else round(t1 + atr_d * 1.5, 4)
+    t3 = supply[2] if len(supply) >= 3 else round(t2 + atr_d * 2.0, 4)
+
+    # وقف الخسارة دائماً أسفل الدعم الفعلي
+    sl_buffer = max(atr_d * 0.25, sup1 * 0.03)
+    sl1 = round(max(sup1 - sl_buffer, 0.0001), 4)
+    sl2 = round(max(sup2 - sl_buffer, 0.0001), 4)
+
+    # تقييم جودة نقطة الدخول الحالية مقارنة بأقرب دعم
+    dist_to_sup1_pct = ((live_price - sup1) / live_price) * 100
+    if dist_to_sup1_pct <= 5.0:
+        entry_advice = f"✅ السعر قريب من الدعم الأول (فرق {dist_to_sup1_pct:.1f}%) — مناسب للمراقبة والدخول"
+    elif dist_to_sup1_pct <= 12.0:
+        entry_advice = f"⚖️ السعر متوسط البعد عن الدعم ({dist_to_sup1_pct:.1f}%) — يفضل الدخول على دفعات"
     else:
-        hist_high = float(df["high"].iloc[:-1].max())
-        hist_low = float(df["low"].min())
-        depth = max(hist_high - hist_low, atr * 2)
-        base = max(live_price, hist_high)
-        t1, t2, t3 = base + depth * 0.5, base + depth * 1.0, base + depth * 1.382
+        entry_advice = f"⚠️ السعر بعيد عن الدعم ({dist_to_sup1_pct:.1f}%) — يفضل انتظار التراجع قرب {fmt_price(sup1)}"
 
-    sl1 = max((demand[0] - band if demand else live_price - atr) - atr * 0.15, live_price * 0.85)
-    sl2 = max((demand[1] - band if len(demand) > 1 else sl1 - atr * 0.8) - atr * 0.2, sl1 * 0.94)
-
+    # المؤشرات الفنية
     delta = df["close"].diff()
     gain = delta.clip(lower=0).rolling(14).mean()
     loss = (-delta.clip(upper=0)).rolling(14).mean()
@@ -237,11 +258,12 @@ def analyze_dataframe(df: pd.DataFrame, live_price: float):
     pattern = "اختراق مقاومة (Breakout) 🚀" if live_price > prev_high else "تجميع / حركة داخل النطاق 📊"
 
     return {
-        "df": df, "price": live_price, "atr": atr,
-        "demand": demand, "supply": supply,
+        "df": df, "price": live_price, "atr": atr_d,
+        "demand": [sup1, sup2], "supply": [t1, t2],
         "sup1": sup1, "sup2": sup2,
         "t1": t1, "t2": t2, "t3": t3,
         "sl1": sl1, "sl2": sl2,
+        "entry_advice": entry_advice,
         "rsi": rsi, "macd_bull": macd_bull,
         "pattern": pattern
     }
@@ -263,14 +285,9 @@ def render_chart_image(info: dict, plan: dict, tf_title="Daily + Live"):
         ax.axhline(d, color="#10b981", linestyle="-", linewidth=1.4, alpha=0.9)
         ax.text(1, d, f" Demand {idx+1}: {fmt_price(d)}", color="#10b981", fontsize=8.5, va="bottom", fontweight="bold")
 
-    if plan["supply"]:
-        for idx, s in enumerate(plan["supply"][:2]):
-            ax.axhline(s, color="#ef4444", linestyle="-", linewidth=1.4, alpha=0.9)
-            ax.text(1, s, f" Supply {idx+1}: {fmt_price(s)}", color="#ef4444", fontsize=8.5, va="bottom", fontweight="bold")
-    else:
-        for idx, t in enumerate([plan["t1"], plan["t2"]]):
-            ax.axhline(t, color="#38bdf8", linestyle="--", linewidth=1.3, alpha=0.9)
-            ax.text(1, t, f" Target {idx+1}: {fmt_price(t)}", color="#38bdf8", fontsize=8.5, va="bottom", fontweight="bold")
+    for idx, s in enumerate(plan["supply"][:2]):
+        ax.axhline(s, color="#38bdf8", linestyle="--", linewidth=1.3, alpha=0.9)
+        ax.text(1, s, f" Target {idx+1}: {fmt_price(s)}", color="#38bdf8", fontsize=8.5, va="bottom", fontweight="bold")
 
     ax.axhline(plan["sl1"], color="#f59e0b", linestyle=":", linewidth=1.4)
     ax.text(len(df) - 1, plan["sl1"], f"SL1: {fmt_price(plan['sl1'])} ", color="#f59e0b", fontsize=8.5, ha="right", va="top", fontweight="bold")
@@ -304,8 +321,9 @@ def send_telegram_analysis(chat_id: str, raw_symbol: str):
         })
         return
 
+    df_hourly, _, _ = fetch_yahoo_candles(info["yahoo"], interval="1h", rng="1mo")
     live_price, session_tag = get_true_live_price(info, df_daily, meta_daily)
-    plan = analyze_dataframe(df_daily, live_price)
+    plan = analyze_dataframe(df_daily, df_hourly, live_price)
     chart_buf = render_chart_image(info, plan, tf_title="Daily + Pre/Post")
 
     cur = esc_html(info["currency"])
@@ -327,7 +345,8 @@ def send_telegram_analysis(chat_id: str, raw_symbol: str):
         f"📊 <b>التحليل الفني: {esc_html(full_name)} ({esc_html(info['display'])})</b>\n"
         f"━━━━━━━━━━━━━━━━━━\n"
         f"💵 <b>السعر الحالي [{esc_html(session_tag)}]:</b> <code>{fmt_price(plan['price'])} {cur}</code>\n"
-        f"📐 <b>الحالة الفنية:</b> {esc_html(plan['pattern'])}\n\n"
+        f"📐 <b>الحالة الفنية:</b> {esc_html(plan['pattern'])}\n"
+        f"💡 <b>قرار الدخول:</b> {esc_html(plan['entry_advice'])}\n\n"
         f"🟢 <b>منطقة الدخول / الدعم (Demand):</b>\n"
         f"   • الدعم الأول: <code>{fmt_price(plan['sup1'])} {cur}</code>\n"
         f"   • الدعم الثاني: <code>{fmt_price(plan['sup2'])} {cur}</code>\n\n"
@@ -361,7 +380,7 @@ def run_bot_polling():
         try:
             r_msg = requests.post(f"{TG_API}/sendMessage", json={
                 "chat_id": ALLOWED_CHAT_ID,
-                "text": "✅ البوت متصل وجاهز بالسعر اللحظي (Pre-Market / Live / After-Hours)!"
+                "text": "✅ البوت متصل وجاهز بالتحديث الذكي للدعوم والسعر اللحظي!"
             }, timeout=8).json()
             print("Startup notify:", r_msg, flush=True)
         except Exception as e:
@@ -403,7 +422,7 @@ def run_bot_polling():
                 if text in ("/start", "/help"):
                     requests.post(f"{TG_API}/sendMessage", json={
                         "chat_id": chat_id,
-                        "text": "أهلاً بك! 👋 أرسل أي رمز سهم (مثل MEDS أو NAMI أو 2222 أو GOLD) وسأرسل لك السعر اللحظي المباشر والشارت والتحليل فوراً."
+                        "text": "أهلاً بك! 👋 أرسل أي رمز سهم (مثل OPTT أو MEDS أو 2222 أو GOLD) وسأرسل لك السعر اللحظي المباشر والشارت والتحليل فوراً."
                     })
                 elif len(text) <= 20:
                     send_telegram_analysis(chat_id, text)
