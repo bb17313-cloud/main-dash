@@ -602,7 +602,18 @@ def run_bot_polling():
                     }, timeout=10)
                     continue
 
-                if text in ("/start", "/help"):
+                # معالجة أمر /start مع الرمز
+                if text.lower().startswith("/start"):
+                    parts = text.split(maxsplit=1)
+                    if len(parts) > 1 and parts[1].strip():
+                        ticker = parts[1].strip()
+                        send_telegram_analysis(chat_id, ticker)
+                    else:
+                        HTTP.post(f"{TG_API}/sendMessage", json={
+                            "chat_id": chat_id,
+                            "text": "أهلاً بك! 👋 أرسل أي رمز سهم (مثل TPET أو SMCI أو 4040 أو GOLD) وسأرسل لك التقرير التحليلي متبوعاً بـ 4 شارتات بالسعر اللحظي Live."
+                        }, timeout=10)
+                elif text == "/help":
                     HTTP.post(f"{TG_API}/sendMessage", json={
                         "chat_id": chat_id,
                         "text": "أهلاً بك! 👋 أرسل أي رمز سهم (مثل TPET أو SMCI أو 4040 أو GOLD) وسأرسل لك التقرير التحليلي متبوعاً بـ 4 شارتات بالسعر اللحظي Live."
