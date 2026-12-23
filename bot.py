@@ -201,20 +201,33 @@ def get_true_live_price(info: dict, df_5m: pd.DataFrame, meta_5m: dict, df_daily
     return fallback, "Last Close", "Live"
 
 def build_summary_report(df_daily: pd.DataFrame, df_hourly: pd.DataFrame, live_price: float, meta_daily: dict):
-    """بناء التقرير التحليلي الأول (الرسالة الأولى قبل الشارتات)."""
+    """بناء التقرير التحليلي الأول مع حماية ضد فجوات التقسيم العكسي (Reverse Split)."""
     df = df_daily.copy()
     df.iloc[-1, df.columns.get_loc("close")] = live_price
     df.iloc[-1, df.columns.get_loc("high")] = max(df["high"].iloc[-1], live_price)
     df.iloc[-1, df.columns.get_loc("low")] = min(df["low"].iloc[-1], live_price)
+
+    # كشف التقسيم العكسي / الفجوات السعرية الشاذة في آخر 15 شمعة
+    split_warning = False
+    if len(df) >= 3:
+        recent_closes = df["close"].tail(15)
+        max_c = float(recent_closes.max())
+        min_c = float(recent_closes.min())
+        if min_c > 0 and (max_c / min_c) > 4.0:
+            split_warning = True
 
     tr_d = pd.concat([
         df["high"] - df["low"],
         (df["high"] - df["close"].shift()).abs(),
         (df["low"] - df["close"].shift()).abs()
     ], axis=1).max(axis=1)
-    atr_d = float(tr_d.tail(14).mean()) if len(tr_d) >= 14 else live_price * 0.04
-    if pd.isna(atr_d) or atr_d <= 0:
+
+    # استخدام الوسيط (median) بدل المتوسط (mean) + سقف أمان للـ ATR
+    raw_atr = float(tr_d.tail(14).median()) if len(tr_d) >= 14 else live_price * 0.04
+    if pd.isna(raw_atr) or raw_atr <= 0:
         atr_d = live_price * 0.04
+    else:
+        atr_d = min(raw_atr, live_price * 0.15)
 
     pivot_lows, pivot_highs = [], []
 
@@ -234,9 +247,20 @@ def build_summary_report(df_daily: pd.DataFrame, df_hourly: pd.DataFrame, live_p
         if df["high"].iloc[i] == win["high"].max():
             pivot_highs.append(float(df["high"].iloc[i]))
 
+    # فلترة القمم والقيعان الشاذة البعيدة جداً عن السعر الحالي (آثار التقسيم غير المعدلة)
+    if split_warning:
+        pivot_highs = [x for x in pivot_highs if x <= live_price * 3.0]
+        pivot_lows = [x for x in pivot_lows if x >= live_price * 0.25]
+
     hist_min = float(df["low"].iloc[:-1].min()) if len(df) > 1 else float(df["low"].min())
+    if split_warning and hist_min < live_price * 0.25:
+        hist_min = live_price * 0.70
+
     w52_low = meta_daily.get("fiftyTwoWeekLow")
-    major_low = min(float(w52_low), hist_min) if (w52_low and float(w52_low) > 0) else hist_min
+    if w52_low and float(w52_low) > 0 and (not split_warning or float(w52_low) >= live_price * 0.25):
+        major_low = min(float(w52_low), hist_min)
+    else:
+        major_low = hist_min
 
     min_gap = max(atr_d * 0.35, live_price * 0.025)
 
@@ -247,11 +271,12 @@ def build_summary_report(df_daily: pd.DataFrame, df_hourly: pd.DataFrame, live_p
                 out.append(x)
         return out[:4]
 
-    demand = pick_zones(sorted([x for x in pivot_lows if x < live_price * 0.985], reverse=True))
+    demand = pick_zones(sorted([x for x in pivot_lows if 0 < x < live_price * 0.985], reverse=True))
     supply = pick_zones(sorted([x for x in pivot_highs if x > live_price * 1.015]))
 
-    sup1 = demand[0] if len(demand) >= 1 else round(live_price - atr_d * 0.6, 4)
-    sup2 = demand[1] if len(demand) >= 2 else round(sup1 - atr_d * 0.8, 4)
+    # حماية جميع الدعوم من القيم السالبة أو الصفرية
+    sup1 = demand[0] if len(demand) >= 1 else round(max(live_price - atr_d * 0.6, live_price * 0.85), 4)
+    sup2 = demand[1] if len(demand) >= 2 else round(max(sup1 - atr_d * 0.8, sup1 * 0.85), 4)
 
     if len(demand) >= 3 and demand[2] > major_low * 1.04:
         sup3 = demand[2]
@@ -260,7 +285,7 @@ def build_summary_report(df_daily: pd.DataFrame, df_hourly: pd.DataFrame, live_p
         sup3 = major_low
         sup3_label = "قاع رئيسي / 52 أسبوعاً"
     else:
-        sup3 = round(max(sup2 - atr_d * 1.0, major_low), 4)
+        sup3 = round(max(sup2 - atr_d * 1.0, major_low, sup2 * 0.75), 4)
         sup3_label = "دعم ممتد"
 
     show_separate_major = major_low < sup3 * 0.97
@@ -269,13 +294,19 @@ def build_summary_report(df_daily: pd.DataFrame, df_hourly: pd.DataFrame, live_p
     t2 = supply[1] if len(supply) >= 2 else round(t1 + atr_d * 1.5, 4)
     t3 = supply[2] if len(supply) >= 3 else round(t2 + atr_d * 2.0, 4)
 
-    sl_buffer = max(atr_d * 0.25, sup1 * 0.03)
-    sl1 = round(max(sup1 - sl_buffer, 0.0001), 4)
-    sl2 = round(max(sup2 - sl_buffer, 0.0001), 4)
-    sl3 = round(max(sup3 - sl_buffer, 0.0001), 4)
+    # وقف خسارة منطقي (لا يعتمد على ATR متضخم، ولا ينزل عن 85% من الدعم)
+    sl_buffer1 = min(max(atr_d * 0.25, sup1 * 0.03), sup1 * 0.15)
+    sl_buffer2 = min(max(atr_d * 0.25, sup2 * 0.03), sup2 * 0.15)
+    sl_buffer3 = min(max(atr_d * 0.25, sup3 * 0.03), sup3 * 0.15)
+
+    sl1 = round(max(sup1 - sl_buffer1, 0.0001), 4)
+    sl2 = round(max(sup2 - sl_buffer2, 0.0001), 4)
+    sl3 = round(max(sup3 - sl_buffer3, 0.0001), 4)
 
     dist_to_sup1_pct = ((live_price - sup1) / live_price) * 100
-    if dist_to_sup1_pct <= 5.0:
+    if split_warning:
+        entry_advice = "⚠️ تنبيه: رُصدت فجوة سعرية/تقسيم عكسي محتمل — يُفضل التحقق من الشارت يدوياً"
+    elif dist_to_sup1_pct <= 5.0:
         entry_advice = f"✅ السعر قريب من الدعم الأول (فرق {dist_to_sup1_pct:.1f}%) — مناسب للمراقبة والدخول"
     elif dist_to_sup1_pct <= 12.0:
         entry_advice = f"⚖️ السعر متوسط البعد عن الدعم ({dist_to_sup1_pct:.1f}%) — يفضل الدخول على دفعات"
@@ -306,7 +337,8 @@ def build_summary_report(df_daily: pd.DataFrame, df_hourly: pd.DataFrame, live_p
         "sl1": sl1, "sl2": sl2, "sl3": sl3,
         "entry_advice": entry_advice,
         "rsi": rsi, "macd_bull": macd_bull,
-        "pattern": pattern
+        "pattern": pattern,
+        "split_warning": split_warning
     }
 
 def analyze_timeframe(df_in: pd.DataFrame, live_price: float, max_candles: int = 130, major_low: float = None):
@@ -321,9 +353,12 @@ def analyze_timeframe(df_in: pd.DataFrame, live_price: float, max_candles: int =
         (df["high"] - df["close"].shift()).abs(),
         (df["low"] - df["close"].shift()).abs()
     ], axis=1).max(axis=1)
-    atr = float(tr.tail(14).mean()) if len(tr) >= 14 else live_price * 0.025
-    if pd.isna(atr) or atr <= 0:
+
+    raw_atr = float(tr.tail(14).median()) if len(tr) >= 14 else live_price * 0.025
+    if pd.isna(raw_atr) or raw_atr <= 0:
         atr = live_price * 0.025
+    else:
+        atr = min(raw_atr, live_price * 0.12)
 
     zone_half_h = atr * 0.22
     min_gap = max(atr * 0.45, live_price * 0.008)
@@ -602,7 +637,6 @@ def run_bot_polling():
                     }, timeout=10)
                     continue
 
-                # معالجة أمر /start مع الرمز
                 if text.lower().startswith("/start"):
                     parts = text.split(maxsplit=1)
                     if len(parts) > 1 and parts[1].strip():
