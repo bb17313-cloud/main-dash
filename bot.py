@@ -93,8 +93,8 @@ def fmt_price(v):
 def esc_html(text: str):
     return str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
-def fetch_company_profile_and_news(info: dict):
-    """جلب النشاط والقطاع وأحدث خبر صدر خلال آخر 72 ساعة فقط."""
+def fetch_company_profile_and_news(info: dict, full_name: str = ""):
+    """جلب النشاط والقطاع وأحدث خبر حقيقي يخص الشركة نفسها خلال آخر 72 ساعة."""
     industry = "غير متوفر"
     sector = "غير متوفر"
     news_text = "لا توجد أخبار جديدة خلال آخر 72 ساعة"
@@ -108,55 +108,79 @@ def fetch_company_profile_and_news(info: dict):
     sym_yahoo = info["yahoo"]
     sym_display = info["display"]
     now_ts = time.time()
-    cutoff_ts = now_ts - (72 * 3600)  # آخر 72 ساعة فقط
+    cutoff_ts = now_ts - (72 * 3600)
 
-    # 1️⃣ جلب النشاط والقطاع
+    # تجهيز كلمات التحقق من أن الخبر يخص الشركة فعلاً
+    keywords = {sym_display.lower()}
+    if full_name:
+        clean_name = re.sub(r'\b(inc|corp|corporation|ltd|llc|co|company|plc|group|holdings|the)\b\.?', '', full_name.lower())
+        for w in re.split(r'[\s,\-\.]+', clean_name):
+            if len(w) >= 4:
+                keywords.add(w)
+                break
+
+    noise_phrases = [
+        "lays out", "opinion", "commentary", "should you buy", "3 stocks",
+        "2 stocks", "5 stocks", "top stocks", "best stocks", "tail risk",
+        "wall street's", "motley fool"
+    ]
+
+    def is_relevant_news(title: str):
+        t = (title or "").lower()
+        if not t:
+            return False
+        if any(np_phrase in t for np_phrase in noise_phrases):
+            return False
+        return any(re.search(rf'\b{re.escape(kw)}\b', t) for kw in keywords)
+
+    # 1️⃣ جلب النشاط والقطاع (TradingView Scanner / Finnhub)
     if info["market"] in ("US", "SA"):
-        if info["market"] == "US" and FINNHUB_API_KEY:
+        try:
+            if info["market"] == "US":
+                tv_url = "https://scanner.tradingview.com/america/scan"
+                payload = {
+                    "symbols": {"tickers": [
+                        f"NASDAQ:{sym_display}",
+                        f"NYSE:{sym_display}",
+                        f"AMEX:{sym_display}"
+                    ]},
+                    "columns": ["sector", "industry"]
+                }
+            else:
+                tv_url = "https://scanner.tradingview.com/ksa/scan"
+                payload = {
+                    "symbols": {"tickers": [f"TADAWUL:{sym_display}"]},
+                    "columns": ["sector", "industry"]
+                }
+
+            r = HTTP.post(tv_url, json=payload, headers=headers, timeout=6)
+            if r.status_code == 200:
+                rows = r.json().get("data", [])
+                if rows and len(rows[0].get("d", [])) >= 2:
+                    tv_sector, tv_industry = rows[0]["d"][0], rows[0]["d"][1]
+                    if tv_sector:
+                        sector = str(tv_sector)
+                    if tv_industry:
+                        industry = str(tv_industry)
+        except Exception:
+            pass
+
+        if (industry == "غير متوفر" or sector == "غير متوفر") and info["market"] == "US" and FINNHUB_API_KEY:
             try:
                 p_url = f"https://finnhub.io/api/v1/stock/profile2?symbol={urllib.parse.quote(sym_display)}&token={FINNHUB_API_KEY}"
                 p_res = HTTP.get(p_url, timeout=6).json()
                 if p_res.get("finnhubIndustry"):
-                    industry = p_res["finnhubIndustry"]
-                    sector = p_res["finnhubIndustry"]
+                    if industry == "غير متوفر":
+                        industry = p_res["finnhubIndustry"]
+                    if sector == "غير متوفر":
+                        sector = p_res["finnhubIndustry"]
             except Exception:
                 pass
 
-        # Yahoo fallback / enrichment للحصول على Sector و Industry بدقة
-        if industry == "غير متوفر" or sector == "غير متوفر" or sector == industry:
-            for host in ("query1", "query2"):
-                try:
-                    u = f"https://{host}.finance.yahoo.com/v10/finance/quoteSummary/{urllib.parse.quote(sym_yahoo)}?modules=assetProfile"
-                    r = HTTP.get(u, headers=headers, timeout=6)
-                    if r.status_code == 200:
-                        ap = r.json().get("quoteSummary", {}).get("result", [{}])[0].get("assetProfile", {})
-                        if ap.get("industry"):
-                            industry = ap["industry"]
-                        if ap.get("sector"):
-                            sector = ap["sector"]
-                        break
-                except Exception:
-                    continue
-
-    # 2️⃣ جلب أحدث خبر خلال آخر 72 ساعة
+    # 2️⃣ جلب أحدث خبر يخص الشركة (أولوية لـ Finnhub للأسهم الأمريكية)
     latest_news = None  # (timestamp, title, url)
 
-    # محاولة Yahoo Search News أولاً (يعمل لجميع الأسواق بدون مفتاح)
-    try:
-        search_url = f"https://query1.finance.yahoo.com/v1/finance/search?q={urllib.parse.quote(sym_yahoo)}&newsCount=8&quotesCount=0"
-        r = HTTP.get(search_url, headers=headers, timeout=6)
-        if r.status_code == 200:
-            items = r.json().get("news", [])
-            recent = [it for it in items if float(it.get("providerPublishTime", 0)) >= cutoff_ts]
-            if recent:
-                recent.sort(key=lambda x: float(x.get("providerPublishTime", 0)), reverse=True)
-                top = recent[0]
-                latest_news = (float(top["providerPublishTime"]), top.get("title", "").strip(), top.get("link", ""))
-    except Exception:
-        pass
-
-    # محاولة Finnhub News للأسهم الأمريكية كبديل إذا لم يُعثر على خبر
-    if not latest_news and info["market"] == "US" and FINNHUB_API_KEY:
+    if info["market"] == "US" and FINNHUB_API_KEY:
         try:
             d_from = datetime.fromtimestamp(cutoff_ts, tz=timezone.utc).strftime("%Y-%m-%d")
             d_to = datetime.fromtimestamp(now_ts, tz=timezone.utc).strftime("%Y-%m-%d")
@@ -164,11 +188,32 @@ def fetch_company_profile_and_news(info: dict):
                       f"&from={d_from}&to={d_to}&token={FINNHUB_API_KEY}")
             items = HTTP.get(fn_url, timeout=6).json()
             if isinstance(items, list):
-                recent = [it for it in items if float(it.get("datetime", 0)) >= cutoff_ts]
+                recent = [
+                    it for it in items
+                    if float(it.get("datetime", 0)) >= cutoff_ts and is_relevant_news(it.get("headline", ""))
+                ]
                 if recent:
                     recent.sort(key=lambda x: float(x.get("datetime", 0)), reverse=True)
                     top = recent[0]
                     latest_news = (float(top["datetime"]), top.get("headline", "").strip(), top.get("url", ""))
+        except Exception:
+            pass
+
+    # بديل Yahoo Search News مع نفس الفلترة
+    if not latest_news:
+        try:
+            search_url = f"https://query1.finance.yahoo.com/v1/finance/search?q={urllib.parse.quote(sym_yahoo)}&newsCount=12&quotesCount=0"
+            r = HTTP.get(search_url, headers=headers, timeout=6)
+            if r.status_code == 200:
+                items = r.json().get("news", [])
+                recent = [
+                    it for it in items
+                    if float(it.get("providerPublishTime", 0)) >= cutoff_ts and is_relevant_news(it.get("title", ""))
+                ]
+                if recent:
+                    recent.sort(key=lambda x: float(x.get("providerPublishTime", 0)), reverse=True)
+                    top = recent[0]
+                    latest_news = (float(top["providerPublishTime"]), top.get("title", "").strip(), top.get("link", ""))
         except Exception:
             pass
 
@@ -594,7 +639,7 @@ def send_telegram_analysis(chat_id: str, raw_symbol: str):
         }, timeout=10)
         return
 
-    industry, sector, news_text = fetch_company_profile_and_news(info)
+    industry, sector, news_text = fetch_company_profile_and_news(info, full_name)
     df_weekly, _, _ = fetch_yahoo_candles(info["yahoo"], interval="1wk", rng="2y")
     df_1h, _, _ = fetch_yahoo_candles(info["yahoo"], interval="1h", rng="2mo")
     df_2h = resample_to_2h(df_1h)
