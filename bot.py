@@ -93,6 +93,96 @@ def fmt_price(v):
 def esc_html(text: str):
     return str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
+def fetch_company_profile_and_news(info: dict):
+    """جلب النشاط والقطاع وأحدث خبر صدر خلال آخر 72 ساعة فقط."""
+    industry = "غير متوفر"
+    sector = "غير متوفر"
+    news_text = "لا توجد أخبار جديدة خلال آخر 72 ساعة"
+
+    if info["market"] == "CRYPTO":
+        industry, sector = "عملات رقمية", "الأصول المشفرة"
+    elif info["market"] == "COMMODITY":
+        industry, sector = "سلع / عقود آجلة", "السلع"
+
+    headers = {"User-Agent": "Mozilla/5.0"}
+    sym_yahoo = info["yahoo"]
+    sym_display = info["display"]
+    now_ts = time.time()
+    cutoff_ts = now_ts - (72 * 3600)  # آخر 72 ساعة فقط
+
+    # 1️⃣ جلب النشاط والقطاع
+    if info["market"] in ("US", "SA"):
+        if info["market"] == "US" and FINNHUB_API_KEY:
+            try:
+                p_url = f"https://finnhub.io/api/v1/stock/profile2?symbol={urllib.parse.quote(sym_display)}&token={FINNHUB_API_KEY}"
+                p_res = HTTP.get(p_url, timeout=6).json()
+                if p_res.get("finnhubIndustry"):
+                    industry = p_res["finnhubIndustry"]
+                    sector = p_res["finnhubIndustry"]
+            except Exception:
+                pass
+
+        # Yahoo fallback / enrichment للحصول على Sector و Industry بدقة
+        if industry == "غير متوفر" or sector == "غير متوفر" or sector == industry:
+            for host in ("query1", "query2"):
+                try:
+                    u = f"https://{host}.finance.yahoo.com/v10/finance/quoteSummary/{urllib.parse.quote(sym_yahoo)}?modules=assetProfile"
+                    r = HTTP.get(u, headers=headers, timeout=6)
+                    if r.status_code == 200:
+                        ap = r.json().get("quoteSummary", {}).get("result", [{}])[0].get("assetProfile", {})
+                        if ap.get("industry"):
+                            industry = ap["industry"]
+                        if ap.get("sector"):
+                            sector = ap["sector"]
+                        break
+                except Exception:
+                    continue
+
+    # 2️⃣ جلب أحدث خبر خلال آخر 72 ساعة
+    latest_news = None  # (timestamp, title, url)
+
+    # محاولة Yahoo Search News أولاً (يعمل لجميع الأسواق بدون مفتاح)
+    try:
+        search_url = f"https://query1.finance.yahoo.com/v1/finance/search?q={urllib.parse.quote(sym_yahoo)}&newsCount=8&quotesCount=0"
+        r = HTTP.get(search_url, headers=headers, timeout=6)
+        if r.status_code == 200:
+            items = r.json().get("news", [])
+            recent = [it for it in items if float(it.get("providerPublishTime", 0)) >= cutoff_ts]
+            if recent:
+                recent.sort(key=lambda x: float(x.get("providerPublishTime", 0)), reverse=True)
+                top = recent[0]
+                latest_news = (float(top["providerPublishTime"]), top.get("title", "").strip(), top.get("link", ""))
+    except Exception:
+        pass
+
+    # محاولة Finnhub News للأسهم الأمريكية كبديل إذا لم يُعثر على خبر
+    if not latest_news and info["market"] == "US" and FINNHUB_API_KEY:
+        try:
+            d_from = datetime.fromtimestamp(cutoff_ts, tz=timezone.utc).strftime("%Y-%m-%d")
+            d_to = datetime.fromtimestamp(now_ts, tz=timezone.utc).strftime("%Y-%m-%d")
+            fn_url = (f"https://finnhub.io/api/v1/company-news?symbol={urllib.parse.quote(sym_display)}"
+                      f"&from={d_from}&to={d_to}&token={FINNHUB_API_KEY}")
+            items = HTTP.get(fn_url, timeout=6).json()
+            if isinstance(items, list):
+                recent = [it for it in items if float(it.get("datetime", 0)) >= cutoff_ts]
+                if recent:
+                    recent.sort(key=lambda x: float(x.get("datetime", 0)), reverse=True)
+                    top = recent[0]
+                    latest_news = (float(top["datetime"]), top.get("headline", "").strip(), top.get("url", ""))
+        except Exception:
+            pass
+
+    if latest_news:
+        pub_ts, title, url = latest_news
+        hours_ago = max(1, int((now_ts - pub_ts) // 3600))
+        short_title = title if len(title) <= 90 else title[:87].rstrip() + "..."
+        if url:
+            news_text = f'<a href="{esc_html(url)}">{esc_html(short_title)}</a> (منذ {hours_ago} س)'
+        else:
+            news_text = f'{esc_html(short_title)} (منذ {hours_ago} س)'
+
+    return industry, sector, news_text
+
 def fetch_yahoo_candles(yahoo_sym: str, interval="1d", rng="6mo"):
     headers = {"User-Agent": "Mozilla/5.0"}
     for host in ("query1", "query2"):
@@ -504,6 +594,7 @@ def send_telegram_analysis(chat_id: str, raw_symbol: str):
         }, timeout=10)
         return
 
+    industry, sector, news_text = fetch_company_profile_and_news(info)
     df_weekly, _, _ = fetch_yahoo_candles(info["yahoo"], interval="1wk", rng="2y")
     df_1h, _, _ = fetch_yahoo_candles(info["yahoo"], interval="1h", rng="2mo")
     df_2h = resample_to_2h(df_1h)
@@ -535,6 +626,9 @@ def send_telegram_analysis(chat_id: str, raw_symbol: str):
 
     first_message = (
         f"📊 <b>التحليل الفني: {esc_html(full_name)} ({esc_html(info['display'])})</b>\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"🏭 <b>النشاط:</b> {esc_html(industry)} | <b>القطاع:</b> {esc_html(sector)}\n"
+        f"📰 <b>خبر اليوم:</b> {news_text}\n"
         f"━━━━━━━━━━━━━━━━━━\n"
         f"💵 <b>السعر الحالي [{esc_html(session_tag)}]:</b> <code>{fmt_price(live_price)} {cur}</code>\n"
         f"📐 <b>الحالة الفنية:</b> {esc_html(summary['pattern'])}\n"
