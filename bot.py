@@ -472,7 +472,7 @@ def build_summary_report(df_daily: pd.DataFrame, df_hourly: pd.DataFrame, live_p
     }
 
 def analyze_timeframe(df_in: pd.DataFrame, live_price: float, max_candles: int = 130, major_low: float = None, min_supplies: int = 3):
-    """استخراج احترافي لمناطق العرض والطلب لكل الفواصل بتفعيل تبادل الأدوار (S/R Flip) ورفع التباعد لمنع التراكب."""
+    """استخراج احترافي لمناطق العرض والطلب لكل الفواصل بتفعيل تبادل الأدوار (S/R Flip) ووقف خسارة حقيقي تحت كل دعم."""
     df = df_in.tail(max_candles).copy().reset_index(drop=True)
     df.iloc[-1, df.columns.get_loc("close")] = live_price
     df.iloc[-1, df.columns.get_loc("high")] = max(df["high"].iloc[-1], live_price)
@@ -565,11 +565,22 @@ def analyze_timeframe(df_in: pd.DataFrame, live_price: float, max_candles: int =
             next_top = last_top + step_sup
             supplies.append((max(next_top - zone_half_h, live_price * 1.002), next_top))
 
-    base_sl_anchor = demands[0][0]
-    step_sl = max(atr * 0.35, base_sl_anchor * 0.015)
-    sl1 = round(max(base_sl_anchor - step_sl * 0.6, 0.0001), 4)
-    sl2 = round(max(sl1 - step_sl, 0.0001), 4)
-    sl3 = round(max(sl2 - step_sl, 0.0001), 4)
+    # وقف خسارة حقيقي: كل وقف يُوضع مباشرة تحت منطقة دعم (Demand) فعلية مع هامش أمان بسيط
+    def calc_real_sl(anchor):
+        buf = min(max(atr * 0.25, anchor * 0.015), anchor * 0.08)
+        return round(max(anchor - buf, 0.0001), 4)
+
+    sl1 = calc_real_sl(demands[0][0])
+
+    if len(demands) >= 2:
+        sl2 = calc_real_sl(demands[1][0])
+    else:
+        sl2 = round(max(sl1 - max(atr * 0.35, sl1 * 0.02), 0.0001), 4)
+
+    if len(demands) >= 3:
+        sl3 = calc_real_sl(demands[2][0])
+    else:
+        sl3 = round(max(sl2 - max(atr * 0.35, sl2 * 0.02), 0.0001), 4)
 
     return {
         "df": df, "price": live_price, "atr": atr,
