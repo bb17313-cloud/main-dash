@@ -578,7 +578,7 @@ def analyze_timeframe(df_in: pd.DataFrame, live_price: float, max_candles: int =
     }
 
 def render_classic_chart(info: dict, plan: dict, chart_title: str, date_fmt: str, session_label: str):
-    """رسم الشارت النظيف مع مانع تراكب ذكي للأرقام (Smart Label Spacing)."""
+    """رسم الشارت النظيف مع مانع تراكب يحافظ على الترتيب السعري الحقيقي 100%."""
     df = plan["df"].reset_index(drop=True)
     n = len(df)
 
@@ -600,26 +600,26 @@ def render_classic_chart(info: dict, plan: dict, chart_title: str, date_fmt: str
     fig.patch.set_facecolor("#ffffff")
     ax.set_facecolor("#ffffff")
 
-    labels = []  # (y_real, text, color, fontsize, priority, is_live)
+    labels = []  # (y_real, text, color, fontsize, is_live)
 
     for z_bot, z_top in plan["demands"]:
         ax.axhspan(z_bot, z_top, color="#86efac", alpha=0.45, zorder=1)
         ax.axhline(z_bot, color="#22c55e", linewidth=0.5, alpha=0.5, zorder=1)
         mid_y = (z_bot + z_top) / 2.0
         if y_lo <= mid_y <= y_hi:
-            labels.append((mid_y, f"{fmt_price(z_bot)}", "#15803d", 7.4, 3, False))
+            labels.append((z_bot, f"{fmt_price(z_bot)}", "#15803d", 7.0, False))
 
     for z_bot, z_top in plan["supplies"]:
         ax.axhspan(z_bot, z_top, color="#fca5a5", alpha=0.42, zorder=1)
         ax.axhline(z_top, color="#ef4444", linewidth=0.5, alpha=0.45, zorder=1)
         mid_y = (z_bot + z_top) / 2.0
         if y_lo <= mid_y <= y_hi:
-            labels.append((mid_y, f"{fmt_price(z_top)}", "#b91c1c", 7.4, 3, False))
+            labels.append((z_top, f"{fmt_price(z_top)}", "#b91c1c", 7.0, False))
 
     for sl_val, sl_name in [(plan["sl1"], "SL1"), (plan["sl2"], "SL2"), (plan["sl3"], "SL3")]:
         ax.axhline(sl_val, color="#84cc16", linestyle="--", linewidth=0.95, alpha=0.9, zorder=2)
         if y_lo <= sl_val <= y_hi:
-            labels.append((sl_val, f"{fmt_price(sl_val)} ({sl_name})", "#4d7c0f", 7.2, 2, False))
+            labels.append((sl_val, f"{fmt_price(sl_val)} ({sl_name})", "#4d7c0f", 6.8, False))
 
     for i, row in df.iterrows():
         is_up = row["close"] >= row["open"]
@@ -630,40 +630,36 @@ def render_classic_chart(info: dict, plan: dict, chart_title: str, date_fmt: str
         ax.bar(i, body_h, bottom=body_bot, width=0.58, color=c_color, edgecolor=c_color, zorder=4)
 
     ax.axhline(plan["price"], color="#0284c7", linestyle=":", linewidth=1.0, alpha=0.85, zorder=5)
-    labels.append((plan["price"], f"{fmt_price(plan['price'])} ◄", "#0369a1", 7.8, 1, True))
+    labels.append((plan["price"], f"{fmt_price(plan['price'])} ◄", "#0369a1", 7.4, True))
 
-    # --- مانع تراكب النصوص الذكي (Smart Label Spacing) ---
-    # الأولوية: 1 للسعر الحي، 2 لمستويات الوقف (SL)، 3 لمناطق العرض والطلب
-    min_label_gap = (y_hi - y_lo) * 0.038
-    placed_y = []
-    # نثبت السعر الحي أولاً ثم الوقف ثم المناطق
-    for y_real, txt, col, fsz, prio, is_live in sorted(labels, key=lambda x: (x[4], x[0])):
-        y_draw = y_real
-        if not is_live:
-            # نحاول إزاحة النص للأعلى أو الأسفل بمسافة كافية لتجنب أي تداخل
-            tries = 0
-            direction = 1 if y_real >= plan["price"] else -1
-            while any(abs(y_draw - py) < min_label_gap for py in placed_y) and tries < 10:
-                tries += 1
-                step = ((tries + 1) // 2) * min_label_gap
-                sgn = direction if (tries % 2 == 1) else -direction
-                cand = y_real + sgn * step
-                if y_lo <= cand <= y_hi:
-                    y_draw = cand
-            # إذا استمر التداخل داخل الحدود نتخطى طباعة النص الأقل أولوية (الخط والمنطقة يظلان مرسومين)
-            if any(abs(y_draw - py) < min_label_gap * 0.85 for py in placed_y):
-                continue
+    # --- ترتيب وتباعد يحافظ على الترتيب السعري الحقيقي 100% ---
+    labels.sort(key=lambda x: x[0])  # من الأدنى سعرياً إلى الأعلى دائماً
+    min_label_gap = (y_hi - y_lo) * 0.040
+    y_positions = [item[0] for item in labels]
 
-        placed_y.append(y_draw)
+    # تمرير من الأسفل للأعلى لمنع التداخل
+    for i in range(1, len(y_positions)):
+        if y_positions[i] - y_positions[i - 1] < min_label_gap:
+            y_positions[i] = y_positions[i - 1] + min_label_gap
+
+    # تمرير من الأعلى للأسفل إذا تجاوز آخر رقم الحد العلوي
+    if y_positions and y_positions[-1] > y_hi:
+        y_positions[-1] = y_hi
+        for i in range(len(y_positions) - 2, -1, -1):
+            if y_positions[i + 1] - y_positions[i] < min_label_gap:
+                y_positions[i] = y_positions[i + 1] - min_label_gap
+
+    # رسم النصوص بعد ضمان الترتيب السليم وعدم التداخل
+    for (y_real, txt, col, fsz, is_live), y_draw in zip(labels, y_positions):
         if is_live:
             ax.text(
-                n + 0.6, y_draw, txt, color=col, fontsize=fsz,
+                n + 0.8, y_draw, txt, color=col, fontsize=fsz,
                 va="center", ha="left", fontweight="bold", clip_on=False, zorder=7,
-                bbox=dict(facecolor="#ffffff", edgecolor="#0284c7", boxstyle="round,pad=0.18", alpha=0.92, linewidth=0.7)
+                bbox=dict(facecolor="#ffffff", edgecolor="#0284c7", boxstyle="round,pad=0.18", alpha=0.95, linewidth=0.8)
             )
         else:
             ax.text(
-                n + 0.6, y_draw, txt, color=col, fontsize=fsz,
+                n + 0.8, y_draw, txt, color=col, fontsize=fsz,
                 va="center", ha="left", fontweight="bold", clip_on=False, zorder=6
             )
 
@@ -674,7 +670,8 @@ def render_classic_chart(info: dict, plan: dict, chart_title: str, date_fmt: str
     ]
     ax.legend(handles=legend_elements, loc="upper left", frameon=True, facecolor="#ffffff", edgecolor="#cbd5e1", fontsize=8.5)
 
-    ax.set_xlim(-1, n + 9.0)
+    # توسيع الهامش الأيمن لإظهار (SL1) و (SL2) كاملة بدون قص
+    ax.set_xlim(-1, n + 10.5)
     ax.set_ylim(y_lo, y_hi)
 
     tick_indices = np.linspace(0, n - 1, min(7, n), dtype=int)
