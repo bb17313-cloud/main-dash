@@ -472,13 +472,14 @@ def build_summary_report(df_daily: pd.DataFrame, df_hourly: pd.DataFrame, live_p
     }
 
 def analyze_timeframe(df_in: pd.DataFrame, live_price: float, max_candles: int = 130, major_low: float = None, min_supplies: int = 3):
-    """استخراج مناطق الطلب والعرض و3 مستويات وقف للشارت مع ضمان عدد عملي من مناطق العرض."""
+    """استخراج احترافي لمناطق العرض والطلب لكل الفواصل بتفعيل تبادل الأدوار (S/R Flip) واستخدام ATR للتباعد والسُمك فقط."""
     df = df_in.tail(max_candles).copy().reset_index(drop=True)
     df.iloc[-1, df.columns.get_loc("close")] = live_price
     df.iloc[-1, df.columns.get_loc("high")] = max(df["high"].iloc[-1], live_price)
     last_low = float(df["low"].iloc[-1])
     df.iloc[-1, df.columns.get_loc("low")] = min(last_low, live_price) if last_low > 0 else live_price
 
+    # استخدام ATR فقط لحساب سُمك المنطقة والتباعد الأدنى بين المستويات
     tr = pd.concat([
         df["high"] - df["low"],
         (df["high"] - df["close"].shift()).abs(),
@@ -486,66 +487,85 @@ def analyze_timeframe(df_in: pd.DataFrame, live_price: float, max_candles: int =
     ], axis=1).max(axis=1)
 
     raw_atr = float(tr.tail(14).median()) if len(tr) >= 14 else live_price * 0.025
-    if pd.isna(raw_atr) or raw_atr <= 0:
-        atr = live_price * 0.025
-    else:
-        atr = min(raw_atr, live_price * 0.12)
+    atr = min(raw_atr, live_price * 0.12) if (not pd.isna(raw_atr) and raw_atr > 0) else live_price * 0.025
 
-    zone_half_h = atr * 0.22
-    min_gap = max(atr * 0.45, live_price * 0.008)
+    zone_half_h = atr * 0.20                       # سُمك المنطقة
+    min_gap = max(atr * 0.40, live_price * 0.008)  # التباعد الأدنى بين منطقتين
 
-    raw_demands, raw_supplies = [], []
-    for i in range(2, len(df) - 2):
-        win = df.iloc[i-2:i+3]
+    # 1) استخراج جميع القمم والقيعان الحقيقية (رئيسية + فرعية) لتفعيل تبادل الأدوار
+    all_pivots = []  # (level_price, zone_bot, zone_top, base_weight)
+    n = len(df)
+    for i in range(1, n - 1):
         low_i = float(df["low"].iloc[i])
         high_i = float(df["high"].iloc[i])
         body_min = float(min(df["open"].iloc[i], df["close"].iloc[i]))
         body_max = float(max(df["open"].iloc[i], df["close"].iloc[i]))
 
-        if low_i == win["low"].min():
-            z_top = min(max(body_min, low_i + zone_half_h), low_i + atr * 0.45)
-            raw_demands.append((low_i, z_top))
-        if high_i == win["high"].max():
-            z_bot = max(min(body_max, high_i - zone_half_h), high_i - atr * 0.45)
-            raw_supplies.append((z_bot, high_i))
+        # فحص القمة/القاع الرئيسي (نافذة 5 شموع)
+        is_maj_low = (2 <= i <= n - 3) and (low_i == df["low"].iloc[i-2:i+3].min())
+        is_maj_high = (2 <= i <= n - 3) and (high_i == df["high"].iloc[i-2:i+3].max())
 
+        # فحص القمة/القاع الفرعي (نافذة 3 شموع)
+        is_min_low = low_i == df["low"].iloc[i-1:i+2].min()
+        is_min_high = high_i == df["high"].iloc[i-1:i+2].max()
+
+        if is_maj_low or is_min_low:
+            z_top = min(max(body_min, low_i + zone_half_h), low_i + atr * 0.42)
+            all_pivots.append((low_i, low_i, z_top, 2 if is_maj_low else 1))
+
+        if is_maj_high or is_min_high:
+            z_bot = max(min(body_max, high_i - zone_half_h), high_i - atr * 0.42)
+            all_pivots.append((high_i, z_bot, high_i, 2 if is_maj_high else 1))
+
+    # إضافة القاع الأدنى للفريم (والقاع الرئيسي إن تم تمريره)
     tf_min = float(df["low"].iloc[:-1].min()) if len(df) > 1 else float(df["low"].min())
-    raw_demands.append((tf_min, tf_min + zone_half_h))
-    if major_low and major_low > 0 and major_low < live_price * 0.995:
-        raw_demands.append((major_low, major_low + zone_half_h))
+    all_pivots.append((tf_min, tf_min, tf_min + zone_half_h, 2))
+    if major_low and major_low > 0:
+        all_pivots.append((major_low, major_low, major_low + zone_half_h, 3))
 
-    demands = []
-    for z_bot, z_top in sorted(raw_demands, key=lambda x: x[0], reverse=True):
-        if z_bot >= live_price * 0.997:
+    # 2) حساب قوة كل مستوى بناءً على عدد مرات اختبار السعر لنفس النطاق
+    def score_level(z_bot, z_top, base_weight):
+        touches = ((df["low"] <= z_top) & (df["high"] >= z_bot)).sum()
+        return base_weight + min(int(touches), 6) * 0.35
+
+    # 3) تصنيف بتبادل الأدوار:
+    # تحت السعر = Demand (قاع سابق أو قمة مخترقة)
+    # فوق السعر = Supply (قمة سابقة أو قاع مكسور)
+    cand_demands = []
+    cand_supplies = []
+
+    for lvl, z_bot, z_top, w in all_pivots:
+        if lvl <= 0:
             continue
-        if all(abs(z_bot - existing[0]) > min_gap for existing in demands):
-            demands.append((z_bot, min(z_top, live_price * 0.998)))
-        if len(demands) >= 8:
-            break
+        sc = score_level(z_bot, z_top, w)
+        if lvl < live_price * 0.996:
+            cand_demands.append((lvl, z_bot, min(z_top, live_price * 0.998), sc))
+        elif lvl > live_price * 1.004:
+            cand_supplies.append((lvl, max(z_bot, live_price * 1.002), z_top, sc))
 
+    def select_clean_zones(candidates, max_zones=8, sort_asc=True):
+        chosen = []
+        # نبدأ بالأقوى لحفظ أهم مستوى في كل نطاق سعري، ونستخدم min_gap للتباعد فقط
+        for lvl, z_bot, z_top, sc in sorted(candidates, key=lambda x: x[3], reverse=True):
+            if all(abs(lvl - c[0]) > min_gap for c in chosen):
+                chosen.append((lvl, z_bot, z_top))
+        chosen.sort(key=lambda x: x[0], reverse=(not sort_asc))
+        return [(z_bot, z_top) for _, z_bot, z_top in chosen[:max_zones]]
+
+    demands = select_clean_zones(cand_demands, max_zones=8, sort_asc=False)
+    supplies = select_clean_zones(cand_supplies, max_zones=10, sort_asc=True)
+
+    # حماية أخيرة: استخدام ATR فقط في حال عدم وجود أي قيعان/قمم تاريخية (مثلاً قمة تاريخية جديدة)
     if not demands:
         d1 = max(live_price - atr * 0.8, 0.0001)
         demands.append((d1, d1 + zone_half_h))
-    if len(demands) == 1:
-        d2 = max(demands[0][0] - atr * 1.1, 0.0001)
-        demands.append((d2, d2 + zone_half_h))
 
-    supplies = []
-    for z_bot, z_top in sorted(raw_supplies, key=lambda x: x[1]):
-        if z_top <= live_price * 1.003:
-            continue
-        if all(abs(z_top - existing[1]) > min_gap for existing in supplies):
-            supplies.append((max(z_bot, live_price * 1.002), z_top))
-        if len(supplies) >= 10:
-            break
-
-    # ضمان وجود عدد عملي من مناطق العرض (3 أهداف على الأقل) خاصة في شارت الساعتين
-    step_sup = max(atr * 1.1, live_price * 0.008)
-    while len(supplies) < min_supplies:
-        last_top = supplies[-1][1] if supplies else live_price
-        next_top = last_top + step_sup
-        next_bot = max(next_top - zone_half_h, live_price * 1.002)
-        supplies.append((next_bot, next_top))
+    if len(supplies) < min_supplies and not cand_supplies:
+        step_sup = max(atr * 1.1, live_price * 0.01)
+        while len(supplies) < min_supplies:
+            last_top = supplies[-1][1] if supplies else live_price
+            next_top = last_top + step_sup
+            supplies.append((max(next_top - zone_half_h, live_price * 1.002), next_top))
 
     base_sl_anchor = demands[0][0]
     step_sl = max(atr * 0.35, base_sl_anchor * 0.015)
@@ -564,7 +584,6 @@ def render_classic_chart(info: dict, plan: dict, chart_title: str, date_fmt: str
     df = plan["df"].reset_index(drop=True)
     n = len(df)
 
-    # حساب حدود المحور العمودي من الشموع الفعلية فقط (بدون سحب الرسم لأسفل بسبب sl3 أو major_low)
     valid_lows = df["low"][df["low"] > 0]
     y_min = float(valid_lows.min()) if not valid_lows.empty else float(plan["sl1"])
     y_max = float(df["high"].max())
@@ -722,7 +741,7 @@ def send_telegram_analysis(chat_id: str, raw_symbol: str):
         "disable_web_page_preview": True
     }, timeout=15)
 
-    # تمرير major_low للأسبوعي فقط لمنع الفراغ الأبيض في اليومي والساعتين
+    # تطبيق المعالجة الجديدة (تبادل الأدوار + ترتيب القوة) على جميع الفواصل الأربعة
     major_low = summary["major_low"]
     plan_d = analyze_timeframe(df_daily, live_price, max_candles=130, min_supplies=3)
     plan_2h = analyze_timeframe(df_2h if df_2h is not None else df_daily, live_price, max_candles=120, min_supplies=3)
