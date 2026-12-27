@@ -243,15 +243,19 @@ def fetch_yahoo_candles(yahoo_sym: str, interval="1d", rng="6mo"):
             q = res["indicators"]["quote"][0]
             rows = []
             for i, t in enumerate(ts):
-                if q["open"][i] is None or q["close"][i] is None:
+                o, h, l, c = q["open"][i], q["high"][i], q["low"][i], q["close"][i]
+                if o is None or c is None or o <= 0 or c <= 0:
                     continue
+                o, c = float(o), float(c)
+                h = float(h) if (h is not None and h > 0) else max(o, c)
+                l = float(l) if (l is not None and l > 0) else min(o, c)
                 rows.append({
                     "ts": int(t),
                     "time": pd.to_datetime(t, unit="s"),
-                    "open": float(q["open"][i]),
-                    "high": float(q["high"][i]),
-                    "low": float(q["low"][i]),
-                    "close": float(q["close"][i]),
+                    "open": o,
+                    "high": max(h, o, c),
+                    "low": min(l, o, c),
+                    "close": c,
                 })
             if len(rows) < 4:
                 continue
@@ -340,7 +344,8 @@ def build_summary_report(df_daily: pd.DataFrame, df_hourly: pd.DataFrame, live_p
     df = df_daily.copy()
     df.iloc[-1, df.columns.get_loc("close")] = live_price
     df.iloc[-1, df.columns.get_loc("high")] = max(df["high"].iloc[-1], live_price)
-    df.iloc[-1, df.columns.get_loc("low")] = min(df["low"].iloc[-1], live_price)
+    last_low = float(df["low"].iloc[-1])
+    df.iloc[-1, df.columns.get_loc("low")] = min(last_low, live_price) if last_low > 0 else live_price
 
     # كشف التقسيم العكسي / الفجوات السعرية الشاذة في آخر 15 شمعة
     split_warning = False
@@ -481,7 +486,8 @@ def analyze_timeframe(df_in: pd.DataFrame, live_price: float, max_candles: int =
     df = df_in.tail(max_candles).copy().reset_index(drop=True)
     df.iloc[-1, df.columns.get_loc("close")] = live_price
     df.iloc[-1, df.columns.get_loc("high")] = max(df["high"].iloc[-1], live_price)
-    df.iloc[-1, df.columns.get_loc("low")] = min(df["low"].iloc[-1], live_price)
+    last_low = float(df["low"].iloc[-1])
+    df.iloc[-1, df.columns.get_loc("low")] = min(last_low, live_price) if last_low > 0 else live_price
 
     tr = pd.concat([
         df["high"] - df["low"],
@@ -614,6 +620,13 @@ def render_classic_chart(info: dict, plan: dict, chart_title: str, date_fmt: str
         spine.set_linewidth(0.8)
 
     ax.set_title(f"{info['display']} - {chart_title} | {session_label}: {fmt_price(plan['price'])}", fontsize=10.5, fontweight="bold", color="#0f172a", pad=8)
+
+    # ضبط حدود المحور العمودي لمنع تشوه الرسم بسبب أي قيم شاذة
+    valid_lows = df["low"][df["low"] > 0]
+    y_min = min(valid_lows.min(), plan["sl3"]) if not valid_lows.empty else plan["sl3"]
+    y_max = max(df["high"].max(), plan["price"])
+    pad = (y_max - y_min) * 0.08 if y_max > y_min else plan["price"] * 0.05
+    ax.set_ylim(max(0, y_min - pad), y_max + pad)
 
     buf = io.BytesIO()
     plt.tight_layout()
