@@ -472,7 +472,7 @@ def build_summary_report(df_daily: pd.DataFrame, df_hourly: pd.DataFrame, live_p
     }
 
 def analyze_timeframe(df_in: pd.DataFrame, live_price: float, max_candles: int = 130, major_low: float = None, min_supplies: int = 3):
-    """استخراج احترافي لمناطق العرض والطلب لكل الفواصل بتفعيل تبادل الأدوار (S/R Flip) واستخدام ATR للتباعد والسُمك فقط."""
+    """استخراج احترافي لمناطق العرض والطلب لكل الفواصل بتفعيل تبادل الأدوار (S/R Flip) ورفع التباعد لمنع التراكب."""
     df = df_in.tail(max_candles).copy().reset_index(drop=True)
     df.iloc[-1, df.columns.get_loc("close")] = live_price
     df.iloc[-1, df.columns.get_loc("high")] = max(df["high"].iloc[-1], live_price)
@@ -489,11 +489,14 @@ def analyze_timeframe(df_in: pd.DataFrame, live_price: float, max_candles: int =
     raw_atr = float(tr.tail(14).median()) if len(tr) >= 14 else live_price * 0.025
     atr = min(raw_atr, live_price * 0.12) if (not pd.isna(raw_atr) and raw_atr > 0) else live_price * 0.025
 
-    zone_half_h = atr * 0.20                       # سُمك المنطقة
-    min_gap = max(atr * 0.40, live_price * 0.008)  # التباعد الأدنى بين منطقتين
+    valid_lows = df["low"][df["low"] > 0]
+    y_range_est = max(float(df["high"].max()) - float(valid_lows.min()), live_price * 0.05) if not valid_lows.empty else live_price * 0.10
+
+    zone_half_h = atr * 0.20                                # سُمك المنطقة
+    min_gap = max(atr * 0.55, y_range_est * 0.035)          # تباعد واضح يمنع رسم منطقتين فوق بعضهما
 
     # 1) استخراج جميع القمم والقيعان الحقيقية (رئيسية + فرعية) لتفعيل تبادل الأدوار
-    all_pivots = []  # (level_price, zone_bot, zone_top, base_weight)
+    all_pivots = []
     n = len(df)
     for i in range(1, n - 1):
         low_i = float(df["low"].iloc[i])
@@ -501,11 +504,8 @@ def analyze_timeframe(df_in: pd.DataFrame, live_price: float, max_candles: int =
         body_min = float(min(df["open"].iloc[i], df["close"].iloc[i]))
         body_max = float(max(df["open"].iloc[i], df["close"].iloc[i]))
 
-        # فحص القمة/القاع الرئيسي (نافذة 5 شموع)
         is_maj_low = (2 <= i <= n - 3) and (low_i == df["low"].iloc[i-2:i+3].min())
         is_maj_high = (2 <= i <= n - 3) and (high_i == df["high"].iloc[i-2:i+3].max())
-
-        # فحص القمة/القاع الفرعي (نافذة 3 شموع)
         is_min_low = low_i == df["low"].iloc[i-1:i+2].min()
         is_min_high = high_i == df["high"].iloc[i-1:i+2].max()
 
@@ -517,7 +517,6 @@ def analyze_timeframe(df_in: pd.DataFrame, live_price: float, max_candles: int =
             z_bot = max(min(body_max, high_i - zone_half_h), high_i - atr * 0.42)
             all_pivots.append((high_i, z_bot, high_i, 2 if is_maj_high else 1))
 
-    # إضافة القاع الأدنى للفريم (والقاع الرئيسي إن تم تمريره)
     tf_min = float(df["low"].iloc[:-1].min()) if len(df) > 1 else float(df["low"].min())
     all_pivots.append((tf_min, tf_min, tf_min + zone_half_h, 2))
     if major_low and major_low > 0:
@@ -545,7 +544,6 @@ def analyze_timeframe(df_in: pd.DataFrame, live_price: float, max_candles: int =
 
     def select_clean_zones(candidates, max_zones=8, sort_asc=True):
         chosen = []
-        # نبدأ بالأقوى لحفظ أهم مستوى في كل نطاق سعري، ونستخدم min_gap للتباعد فقط
         for lvl, z_bot, z_top, sc in sorted(candidates, key=lambda x: x[3], reverse=True):
             if all(abs(lvl - c[0]) > min_gap for c in chosen):
                 chosen.append((lvl, z_bot, z_top))
@@ -555,7 +553,7 @@ def analyze_timeframe(df_in: pd.DataFrame, live_price: float, max_candles: int =
     demands = select_clean_zones(cand_demands, max_zones=8, sort_asc=False)
     supplies = select_clean_zones(cand_supplies, max_zones=10, sort_asc=True)
 
-    # حماية أخيرة: استخدام ATR فقط في حال عدم وجود أي قيعان/قمم تاريخية (مثلاً قمة تاريخية جديدة)
+    # حماية أخيرة فقط في حال عدم وجود أي قيعان/قمم تاريخية
     if not demands:
         d1 = max(live_price - atr * 0.8, 0.0001)
         demands.append((d1, d1 + zone_half_h))
@@ -580,7 +578,7 @@ def analyze_timeframe(df_in: pd.DataFrame, live_price: float, max_candles: int =
     }
 
 def render_classic_chart(info: dict, plan: dict, chart_title: str, date_fmt: str, session_label: str):
-    """رسم الشارت النظيف بدون فراغات بيضاء مع إخفاء التسميات الخارجة عن نطاق الشموع."""
+    """رسم الشارت النظيف مع مانع تراكب ذكي للأرقام (Smart Label Spacing)."""
     df = plan["df"].reset_index(drop=True)
     n = len(df)
 
@@ -590,7 +588,6 @@ def render_classic_chart(info: dict, plan: dict, chart_title: str, date_fmt: str
     y_min = min(y_min, plan["price"])
     y_max = max(y_max, plan["price"])
 
-    # إظهار أقرب مناطق العرض الإضافية إذا كانت قريبة من الشموع بدون تشويه المقياس
     supply_tops = [z[1] for z in plan["supplies"][:3]]
     if supply_tops:
         y_max = max(y_max, min(max(supply_tops), y_max + (y_max - y_min) * 0.45))
@@ -603,24 +600,26 @@ def render_classic_chart(info: dict, plan: dict, chart_title: str, date_fmt: str
     fig.patch.set_facecolor("#ffffff")
     ax.set_facecolor("#ffffff")
 
+    labels = []  # (y_real, text, color, fontsize, priority, is_live)
+
     for z_bot, z_top in plan["demands"]:
         ax.axhspan(z_bot, z_top, color="#86efac", alpha=0.45, zorder=1)
         ax.axhline(z_bot, color="#22c55e", linewidth=0.5, alpha=0.5, zorder=1)
         mid_y = (z_bot + z_top) / 2.0
         if y_lo <= mid_y <= y_hi:
-            ax.text(n + 0.6, mid_y, f"{fmt_price(z_bot)}", color="#15803d", fontsize=7.5, va="center", ha="left", fontweight="bold", clip_on=False)
+            labels.append((mid_y, f"{fmt_price(z_bot)}", "#15803d", 7.4, 3, False))
 
     for z_bot, z_top in plan["supplies"]:
         ax.axhspan(z_bot, z_top, color="#fca5a5", alpha=0.42, zorder=1)
         ax.axhline(z_top, color="#ef4444", linewidth=0.5, alpha=0.45, zorder=1)
         mid_y = (z_bot + z_top) / 2.0
         if y_lo <= mid_y <= y_hi:
-            ax.text(n + 0.6, mid_y, f"{fmt_price(z_top)}", color="#b91c1c", fontsize=7.5, va="center", ha="left", fontweight="bold", clip_on=False)
+            labels.append((mid_y, f"{fmt_price(z_top)}", "#b91c1c", 7.4, 3, False))
 
     for sl_val, sl_name in [(plan["sl1"], "SL1"), (plan["sl2"], "SL2"), (plan["sl3"], "SL3")]:
         ax.axhline(sl_val, color="#84cc16", linestyle="--", linewidth=0.95, alpha=0.9, zorder=2)
         if y_lo <= sl_val <= y_hi:
-            ax.text(n + 0.6, sl_val, f"{fmt_price(sl_val)} ({sl_name})", color="#4d7c0f", fontsize=7.3, va="center", ha="left", fontweight="bold", clip_on=False)
+            labels.append((sl_val, f"{fmt_price(sl_val)} ({sl_name})", "#4d7c0f", 7.2, 2, False))
 
     for i, row in df.iterrows():
         is_up = row["close"] >= row["open"]
@@ -631,7 +630,42 @@ def render_classic_chart(info: dict, plan: dict, chart_title: str, date_fmt: str
         ax.bar(i, body_h, bottom=body_bot, width=0.58, color=c_color, edgecolor=c_color, zorder=4)
 
     ax.axhline(plan["price"], color="#0284c7", linestyle=":", linewidth=1.0, alpha=0.85, zorder=5)
-    ax.text(n + 0.6, plan["price"], f"{fmt_price(plan['price'])} ◄", color="#0369a1", fontsize=7.8, va="center", ha="left", fontweight="bold", clip_on=False)
+    labels.append((plan["price"], f"{fmt_price(plan['price'])} ◄", "#0369a1", 7.8, 1, True))
+
+    # --- مانع تراكب النصوص الذكي (Smart Label Spacing) ---
+    # الأولوية: 1 للسعر الحي، 2 لمستويات الوقف (SL)، 3 لمناطق العرض والطلب
+    min_label_gap = (y_hi - y_lo) * 0.038
+    placed_y = []
+    # نثبت السعر الحي أولاً ثم الوقف ثم المناطق
+    for y_real, txt, col, fsz, prio, is_live in sorted(labels, key=lambda x: (x[4], x[0])):
+        y_draw = y_real
+        if not is_live:
+            # نحاول إزاحة النص للأعلى أو الأسفل بمسافة كافية لتجنب أي تداخل
+            tries = 0
+            direction = 1 if y_real >= plan["price"] else -1
+            while any(abs(y_draw - py) < min_label_gap for py in placed_y) and tries < 10:
+                tries += 1
+                step = ((tries + 1) // 2) * min_label_gap
+                sgn = direction if (tries % 2 == 1) else -direction
+                cand = y_real + sgn * step
+                if y_lo <= cand <= y_hi:
+                    y_draw = cand
+            # إذا استمر التداخل داخل الحدود نتخطى طباعة النص الأقل أولوية (الخط والمنطقة يظلان مرسومين)
+            if any(abs(y_draw - py) < min_label_gap * 0.85 for py in placed_y):
+                continue
+
+        placed_y.append(y_draw)
+        if is_live:
+            ax.text(
+                n + 0.6, y_draw, txt, color=col, fontsize=fsz,
+                va="center", ha="left", fontweight="bold", clip_on=False, zorder=7,
+                bbox=dict(facecolor="#ffffff", edgecolor="#0284c7", boxstyle="round,pad=0.18", alpha=0.92, linewidth=0.7)
+            )
+        else:
+            ax.text(
+                n + 0.6, y_draw, txt, color=col, fontsize=fsz,
+                va="center", ha="left", fontweight="bold", clip_on=False, zorder=6
+            )
 
     legend_elements = [
         Patch(facecolor="#86efac", edgecolor="none", alpha=0.7, label="Demand"),
@@ -640,7 +674,7 @@ def render_classic_chart(info: dict, plan: dict, chart_title: str, date_fmt: str
     ]
     ax.legend(handles=legend_elements, loc="upper left", frameon=True, facecolor="#ffffff", edgecolor="#cbd5e1", fontsize=8.5)
 
-    ax.set_xlim(-1, n + 7.5)
+    ax.set_xlim(-1, n + 9.0)
     ax.set_ylim(y_lo, y_hi)
 
     tick_indices = np.linspace(0, n - 1, min(7, n), dtype=int)
@@ -741,7 +775,6 @@ def send_telegram_analysis(chat_id: str, raw_symbol: str):
         "disable_web_page_preview": True
     }, timeout=15)
 
-    # تطبيق المعالجة الجديدة (تبادل الأدوار + ترتيب القوة) على جميع الفواصل الأربعة
     major_low = summary["major_low"]
     plan_d = analyze_timeframe(df_daily, live_price, max_candles=130, min_supplies=3)
     plan_2h = analyze_timeframe(df_2h if df_2h is not None else df_daily, live_price, max_candles=120, min_supplies=3)
