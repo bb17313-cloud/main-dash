@@ -471,7 +471,7 @@ def build_summary_report(df_daily: pd.DataFrame, df_hourly: pd.DataFrame, live_p
         "split_warning": split_warning
     }
 
-def analyze_timeframe(df_in: pd.DataFrame, live_price: float, max_candles: int = 130, major_low: float = None, min_supplies: int = 3):
+def analyze_timeframe(df_in: pd.DataFrame, live_price: float, max_candles: int = 130, major_low: float = None, min_supplies: int = 3, use_historical_sl: bool = False):
     """استخراج احترافي لمناطق العرض والطلب لكل الفواصل بتفعيل تبادل الأدوار (S/R Flip) ووقف خسارة حقيقي تحت كل دعم."""
     df = df_in.tail(max_candles).copy().reset_index(drop=True)
     df.iloc[-1, df.columns.get_loc("close")] = live_price
@@ -565,17 +565,36 @@ def analyze_timeframe(df_in: pd.DataFrame, live_price: float, max_candles: int =
             next_top = last_top + step_sup
             supplies.append((max(next_top - zone_half_h, live_price * 1.002), next_top))
 
-    # وقف خسارة حقيقي ديناميكي: وضع وقف أسفل كل منطقة دعم (Demand) فعلية مرسومة على الشارت
+    # وقف خسارة حقيقي: SL1..SL6 أسفل مناطق الدعم الحقيقية
+    sl_anchors = [d_bot for d_bot, _ in demands]
+
+    # في الفاصل الأسبوعي فقط: دمج القيعان التاريخية الأعمق من كامل بيانات الـ 5 سنوات
+    if use_historical_sl and len(sl_anchors) < 6:
+        historical_lows = []
+        full_n = len(df_in)
+        for i in range(2, full_n - 2):
+            low_i = float(df_in["low"].iloc[i])
+            if 0 < low_i < live_price * 0.996 and low_i == df_in["low"].iloc[i-2:i+3].min():
+                historical_lows.append(low_i)
+
+        last_anchor = min(sl_anchors) if sl_anchors else live_price
+        for h_low in sorted(historical_lows, reverse=True):
+            if h_low < last_anchor - min_gap:
+                sl_anchors.append(h_low)
+                last_anchor = h_low
+            if len(sl_anchors) >= 6:
+                break
+
     def calc_real_sl(anchor):
         buf = min(max(atr * 0.25, anchor * 0.015), anchor * 0.08)
         return round(max(anchor - buf, 0.0001), 4)
 
-    stop_losses = [(calc_real_sl(d_bot), f"SL{idx}") for idx, (d_bot, _) in enumerate(demands, start=1)]
+    stop_losses = [(calc_real_sl(anc), f"SL{idx}") for idx, anc in enumerate(sl_anchors[:6], start=1)]
 
     # الإبقاء على sl1..sl3 للتوافق مع بقية الكود
     sl1 = stop_losses[0][0]
-    sl2 = stop_losses[1][0] if len(stop_losses) >= 2 else round(max(sl1 - max(atr * 0.35, sl1 * 0.02), 0.0001), 4)
-    sl3 = stop_losses[2][0] if len(stop_losses) >= 3 else round(max(sl2 - max(atr * 0.35, sl2 * 0.02), 0.0001), 4)
+    sl2 = stop_losses[1][0] if len(stop_losses) >= 2 else sl1
+    sl3 = stop_losses[2][0] if len(stop_losses) >= 3 else sl2
 
     return {
         "df": df, "price": live_price, "atr": atr,
@@ -728,7 +747,8 @@ def send_telegram_analysis(chat_id: str, raw_symbol: str):
         return
 
     industry, sector, news_text = fetch_company_profile_and_news(info, full_name)
-    df_weekly, _, _ = fetch_yahoo_candles(info["yahoo"], interval="1wk", rng="2y")
+    # جلب 5 سنوات للأسبوعي لاستخراج القيعان التاريخية الأعمق (مثل SL4..SL6) مع عرض آخر سنتين فقط
+    df_weekly, _, _ = fetch_yahoo_candles(info["yahoo"], interval="1wk", rng="5y")
     df_1h, _, _ = fetch_yahoo_candles(info["yahoo"], interval="1h", rng="2mo")
     df_2h = resample_to_2h(df_1h)
     df_15m, _, _ = fetch_yahoo_candles(info["yahoo"], interval="15m", rng="10d")
@@ -792,7 +812,7 @@ def send_telegram_analysis(chat_id: str, raw_symbol: str):
     major_low = summary["major_low"]
     plan_d = analyze_timeframe(df_daily, live_price, max_candles=130, min_supplies=3)
     plan_2h = analyze_timeframe(df_2h if df_2h is not None else df_daily, live_price, max_candles=120, min_supplies=3)
-    plan_w = analyze_timeframe(df_weekly if df_weekly is not None else df_daily, live_price, max_candles=104, major_low=major_low, min_supplies=3)
+    plan_w = analyze_timeframe(df_weekly if df_weekly is not None else df_daily, live_price, max_candles=104, major_low=major_low, min_supplies=3, use_historical_sl=True)
     plan_15m = analyze_timeframe(df_15m if df_15m is not None else df_5m, live_price, max_candles=110, min_supplies=3)
 
     sym_esc = esc_html(info['display'])
