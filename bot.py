@@ -565,38 +565,35 @@ def analyze_timeframe(df_in: pd.DataFrame, live_price: float, max_candles: int =
             next_top = last_top + step_sup
             supplies.append((max(next_top - zone_half_h, live_price * 1.002), next_top))
 
-    # وقف خسارة حقيقي: كل وقف يُوضع مباشرة تحت منطقة دعم (Demand) فعلية مع هامش أمان بسيط
+    # وقف خسارة حقيقي ديناميكي: وضع وقف أسفل كل منطقة دعم (Demand) فعلية مرسومة على الشارت
     def calc_real_sl(anchor):
         buf = min(max(atr * 0.25, anchor * 0.015), anchor * 0.08)
         return round(max(anchor - buf, 0.0001), 4)
 
-    sl1 = calc_real_sl(demands[0][0])
+    stop_losses = [(calc_real_sl(d_bot), f"SL{idx}") for idx, (d_bot, _) in enumerate(demands, start=1)]
 
-    if len(demands) >= 2:
-        sl2 = calc_real_sl(demands[1][0])
-    else:
-        sl2 = round(max(sl1 - max(atr * 0.35, sl1 * 0.02), 0.0001), 4)
-
-    if len(demands) >= 3:
-        sl3 = calc_real_sl(demands[2][0])
-    else:
-        sl3 = round(max(sl2 - max(atr * 0.35, sl2 * 0.02), 0.0001), 4)
+    # الإبقاء على sl1..sl3 للتوافق مع بقية الكود
+    sl1 = stop_losses[0][0]
+    sl2 = stop_losses[1][0] if len(stop_losses) >= 2 else round(max(sl1 - max(atr * 0.35, sl1 * 0.02), 0.0001), 4)
+    sl3 = stop_losses[2][0] if len(stop_losses) >= 3 else round(max(sl2 - max(atr * 0.35, sl2 * 0.02), 0.0001), 4)
 
     return {
         "df": df, "price": live_price, "atr": atr,
         "demands": demands, "supplies": supplies,
+        "stop_losses": stop_losses,
         "sl1": sl1, "sl2": sl2, "sl3": sl3
     }
 
 def render_classic_chart(info: dict, plan: dict, chart_title: str, date_fmt: str, session_label: str):
-    """رسم الشارت الاحترافي: السعر الحي ثابت في مكانه الحقيقي 100% مع فصل التسميات للأعلى والأسفل بدون تراكب."""
+    """رسم الشارت الاحترافي: السعر الحي ثابت في مكانه الحقيقي 100% مع رسم وقف حقيقي أسفل كل دعم."""
     df = plan["df"].reset_index(drop=True)
     n = len(df)
 
     valid_lows = df["low"][df["low"] > 0]
-    y_min = float(valid_lows.min()) if not valid_lows.empty else float(plan["sl1"])
+    lowest_sl = min((v for v, _ in plan["stop_losses"]), default=float(plan["sl1"]))
+    y_min = float(valid_lows.min()) if not valid_lows.empty else lowest_sl
     y_max = float(df["high"].max())
-    y_min = min(y_min, plan["price"])
+    y_min = min(y_min, plan["price"], lowest_sl)
     y_max = max(y_max, plan["price"])
 
     supply_tops = [z[1] for z in plan["supplies"][:3]]
@@ -627,7 +624,7 @@ def render_classic_chart(info: dict, plan: dict, chart_title: str, date_fmt: str
         if y_lo <= mid_y <= y_hi:
             labels.append((z_top, f"{fmt_price(z_top)}", "#b91c1c", 7.0, False))
 
-    for sl_val, sl_name in [(plan["sl1"], "SL1"), (plan["sl2"], "SL2"), (plan["sl3"], "SL3")]:
+    for sl_val, sl_name in plan["stop_losses"]:
         ax.axhline(sl_val, color="#84cc16", linestyle="--", linewidth=0.95, alpha=0.9, zorder=2)
         if y_lo <= sl_val <= y_hi:
             labels.append((sl_val, f"{fmt_price(sl_val)} ({sl_name})", "#4d7c0f", 6.8, False))
