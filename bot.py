@@ -110,7 +110,6 @@ def fetch_company_profile_and_news(info: dict, full_name: str = ""):
     now_ts = time.time()
     cutoff_ts = now_ts - (72 * 3600)
 
-    # تجهيز كلمات التحقق من أن الخبر يخص الشركة فعلاً
     keywords = {sym_display.lower()}
     if full_name:
         clean_name = re.sub(r'\b(inc|corp|corporation|ltd|llc|co|company|plc|group|holdings|the)\b\.?', '', full_name.lower())
@@ -133,7 +132,6 @@ def fetch_company_profile_and_news(info: dict, full_name: str = ""):
             return False
         return any(re.search(rf'\b{re.escape(kw)}\b', t) for kw in keywords)
 
-    # 1️⃣ جلب النشاط والقطاع (TradingView Scanner / Finnhub)
     if info["market"] in ("US", "SA"):
         try:
             if info["market"] == "US":
@@ -177,9 +175,7 @@ def fetch_company_profile_and_news(info: dict, full_name: str = ""):
             except Exception:
                 pass
 
-    # 2️⃣ جلب أحدث خبر يخص الشركة (أولوية لـ Finnhub للأسهم الأمريكية)
-    latest_news = None  # (timestamp, title, url)
-
+    latest_news = None
     if info["market"] == "US" and FINNHUB_API_KEY:
         try:
             d_from = datetime.fromtimestamp(cutoff_ts, tz=timezone.utc).strftime("%Y-%m-%d")
@@ -199,7 +195,6 @@ def fetch_company_profile_and_news(info: dict, full_name: str = ""):
         except Exception:
             pass
 
-    # بديل Yahoo Search News مع نفس الفلترة
     if not latest_news:
         try:
             search_url = f"https://query1.finance.yahoo.com/v1/finance/search?q={urllib.parse.quote(sym_yahoo)}&newsCount=12&quotesCount=0"
@@ -347,7 +342,6 @@ def build_summary_report(df_daily: pd.DataFrame, df_hourly: pd.DataFrame, live_p
     last_low = float(df["low"].iloc[-1])
     df.iloc[-1, df.columns.get_loc("low")] = min(last_low, live_price) if last_low > 0 else live_price
 
-    # كشف التقسيم العكسي / الفجوات السعرية الشاذة في آخر 15 شمعة
     split_warning = False
     if len(df) >= 3:
         recent_closes = df["close"].tail(15)
@@ -362,7 +356,6 @@ def build_summary_report(df_daily: pd.DataFrame, df_hourly: pd.DataFrame, live_p
         (df["low"] - df["close"].shift()).abs()
     ], axis=1).max(axis=1)
 
-    # استخدام الوسيط (median) بدل المتوسط (mean) + سقف أمان للـ ATR
     raw_atr = float(tr_d.tail(14).median()) if len(tr_d) >= 14 else live_price * 0.04
     if pd.isna(raw_atr) or raw_atr <= 0:
         atr_d = live_price * 0.04
@@ -387,7 +380,6 @@ def build_summary_report(df_daily: pd.DataFrame, df_hourly: pd.DataFrame, live_p
         if df["high"].iloc[i] == win["high"].max():
             pivot_highs.append(float(df["high"].iloc[i]))
 
-    # فلترة القمم والقيعان الشاذة البعيدة جداً عن السعر الحالي (آثار التقسيم غير المعدلة)
     if split_warning:
         pivot_highs = [x for x in pivot_highs if x <= live_price * 3.0]
         pivot_lows = [x for x in pivot_lows if x >= live_price * 0.25]
@@ -414,7 +406,6 @@ def build_summary_report(df_daily: pd.DataFrame, df_hourly: pd.DataFrame, live_p
     demand = pick_zones(sorted([x for x in pivot_lows if 0 < x < live_price * 0.985], reverse=True))
     supply = pick_zones(sorted([x for x in pivot_highs if x > live_price * 1.015]))
 
-    # حماية جميع الدعوم من القيم السالبة أو الصفرية
     sup1 = demand[0] if len(demand) >= 1 else round(max(live_price - atr_d * 0.6, live_price * 0.85), 4)
     sup2 = demand[1] if len(demand) >= 2 else round(max(sup1 - atr_d * 0.8, sup1 * 0.85), 4)
 
@@ -434,7 +425,6 @@ def build_summary_report(df_daily: pd.DataFrame, df_hourly: pd.DataFrame, live_p
     t2 = supply[1] if len(supply) >= 2 else round(t1 + atr_d * 1.5, 4)
     t3 = supply[2] if len(supply) >= 3 else round(t2 + atr_d * 2.0, 4)
 
-    # وقف خسارة منطقي (لا يعتمد على ATR متضخم، ولا ينزل عن 85% من الدعم)
     sl_buffer1 = min(max(atr_d * 0.25, sup1 * 0.03), sup1 * 0.15)
     sl_buffer2 = min(max(atr_d * 0.25, sup2 * 0.03), sup2 * 0.15)
     sl_buffer3 = min(max(atr_d * 0.25, sup3 * 0.03), sup3 * 0.15)
@@ -481,8 +471,8 @@ def build_summary_report(df_daily: pd.DataFrame, df_hourly: pd.DataFrame, live_p
         "split_warning": split_warning
     }
 
-def analyze_timeframe(df_in: pd.DataFrame, live_price: float, max_candles: int = 130, major_low: float = None):
-    """استخراج مناطق الطلب والعرض و3 مستويات وقف للشارت."""
+def analyze_timeframe(df_in: pd.DataFrame, live_price: float, max_candles: int = 130, major_low: float = None, min_supplies: int = 3):
+    """استخراج مناطق الطلب والعرض و3 مستويات وقف للشارت مع ضمان عدد عملي من مناطق العرض."""
     df = df_in.tail(max_candles).copy().reset_index(drop=True)
     df.iloc[-1, df.columns.get_loc("close")] = live_price
     df.iloc[-1, df.columns.get_loc("high")] = max(df["high"].iloc[-1], live_price)
@@ -549,9 +539,13 @@ def analyze_timeframe(df_in: pd.DataFrame, live_price: float, max_candles: int =
         if len(supplies) >= 10:
             break
 
-    if not supplies:
-        s1 = live_price + atr * 1.0
-        supplies.append((s1 - zone_half_h, s1))
+    # ضمان وجود عدد عملي من مناطق العرض (3 أهداف على الأقل) خاصة في شارت الساعتين
+    step_sup = max(atr * 1.1, live_price * 0.008)
+    while len(supplies) < min_supplies:
+        last_top = supplies[-1][1] if supplies else live_price
+        next_top = last_top + step_sup
+        next_bot = max(next_top - zone_half_h, live_price * 1.002)
+        supplies.append((next_bot, next_top))
 
     base_sl_anchor = demands[0][0]
     step_sl = max(atr * 0.35, base_sl_anchor * 0.015)
@@ -566,9 +560,25 @@ def analyze_timeframe(df_in: pd.DataFrame, live_price: float, max_candles: int =
     }
 
 def render_classic_chart(info: dict, plan: dict, chart_title: str, date_fmt: str, session_label: str):
-    """رسم الشارت النظيف بنفس الإعدادات والشكل الظاهر في الصور."""
+    """رسم الشارت النظيف بدون فراغات بيضاء مع إخفاء التسميات الخارجة عن نطاق الشموع."""
     df = plan["df"].reset_index(drop=True)
     n = len(df)
+
+    # حساب حدود المحور العمودي من الشموع الفعلية فقط (بدون سحب الرسم لأسفل بسبب sl3 أو major_low)
+    valid_lows = df["low"][df["low"] > 0]
+    y_min = float(valid_lows.min()) if not valid_lows.empty else float(plan["sl1"])
+    y_max = float(df["high"].max())
+    y_min = min(y_min, plan["price"])
+    y_max = max(y_max, plan["price"])
+
+    # إظهار أقرب مناطق العرض الإضافية إذا كانت قريبة من الشموع بدون تشويه المقياس
+    supply_tops = [z[1] for z in plan["supplies"][:3]]
+    if supply_tops:
+        y_max = max(y_max, min(max(supply_tops), y_max + (y_max - y_min) * 0.45))
+
+    pad = (y_max - y_min) * 0.10 if y_max > y_min else plan["price"] * 0.03
+    y_lo = max(0.0, y_min - pad)
+    y_hi = y_max + pad
 
     fig, ax = plt.subplots(figsize=(10.5, 5.4), dpi=150)
     fig.patch.set_facecolor("#ffffff")
@@ -578,17 +588,20 @@ def render_classic_chart(info: dict, plan: dict, chart_title: str, date_fmt: str
         ax.axhspan(z_bot, z_top, color="#86efac", alpha=0.45, zorder=1)
         ax.axhline(z_bot, color="#22c55e", linewidth=0.5, alpha=0.5, zorder=1)
         mid_y = (z_bot + z_top) / 2.0
-        ax.text(n + 0.6, mid_y, f"{fmt_price(z_bot)}", color="#15803d", fontsize=7.5, va="center", ha="left", fontweight="bold")
+        if y_lo <= mid_y <= y_hi:
+            ax.text(n + 0.6, mid_y, f"{fmt_price(z_bot)}", color="#15803d", fontsize=7.5, va="center", ha="left", fontweight="bold", clip_on=False)
 
     for z_bot, z_top in plan["supplies"]:
         ax.axhspan(z_bot, z_top, color="#fca5a5", alpha=0.42, zorder=1)
         ax.axhline(z_top, color="#ef4444", linewidth=0.5, alpha=0.45, zorder=1)
         mid_y = (z_bot + z_top) / 2.0
-        ax.text(n + 0.6, mid_y, f"{fmt_price(z_top)}", color="#b91c1c", fontsize=7.5, va="center", ha="left", fontweight="bold")
+        if y_lo <= mid_y <= y_hi:
+            ax.text(n + 0.6, mid_y, f"{fmt_price(z_top)}", color="#b91c1c", fontsize=7.5, va="center", ha="left", fontweight="bold", clip_on=False)
 
     for sl_val, sl_name in [(plan["sl1"], "SL1"), (plan["sl2"], "SL2"), (plan["sl3"], "SL3")]:
         ax.axhline(sl_val, color="#84cc16", linestyle="--", linewidth=0.95, alpha=0.9, zorder=2)
-        ax.text(n + 0.6, sl_val, f"{fmt_price(sl_val)} ({sl_name})", color="#4d7c0f", fontsize=7.3, va="center", ha="left", fontweight="bold")
+        if y_lo <= sl_val <= y_hi:
+            ax.text(n + 0.6, sl_val, f"{fmt_price(sl_val)} ({sl_name})", color="#4d7c0f", fontsize=7.3, va="center", ha="left", fontweight="bold", clip_on=False)
 
     for i, row in df.iterrows():
         is_up = row["close"] >= row["open"]
@@ -599,7 +612,7 @@ def render_classic_chart(info: dict, plan: dict, chart_title: str, date_fmt: str
         ax.bar(i, body_h, bottom=body_bot, width=0.58, color=c_color, edgecolor=c_color, zorder=4)
 
     ax.axhline(plan["price"], color="#0284c7", linestyle=":", linewidth=1.0, alpha=0.85, zorder=5)
-    ax.text(n + 0.6, plan["price"], f"{fmt_price(plan['price'])} ◄", color="#0369a1", fontsize=7.8, va="center", ha="left", fontweight="bold")
+    ax.text(n + 0.6, plan["price"], f"{fmt_price(plan['price'])} ◄", color="#0369a1", fontsize=7.8, va="center", ha="left", fontweight="bold", clip_on=False)
 
     legend_elements = [
         Patch(facecolor="#86efac", edgecolor="none", alpha=0.7, label="Demand"),
@@ -609,6 +622,8 @@ def render_classic_chart(info: dict, plan: dict, chart_title: str, date_fmt: str
     ax.legend(handles=legend_elements, loc="upper left", frameon=True, facecolor="#ffffff", edgecolor="#cbd5e1", fontsize=8.5)
 
     ax.set_xlim(-1, n + 7.5)
+    ax.set_ylim(y_lo, y_hi)
+
     tick_indices = np.linspace(0, n - 1, min(7, n), dtype=int)
     ax.set_xticks(tick_indices)
     ax.set_xticklabels([df["time"].iloc[idx].strftime(date_fmt) for idx in tick_indices], fontsize=8, color="#334155")
@@ -620,13 +635,6 @@ def render_classic_chart(info: dict, plan: dict, chart_title: str, date_fmt: str
         spine.set_linewidth(0.8)
 
     ax.set_title(f"{info['display']} - {chart_title} | {session_label}: {fmt_price(plan['price'])}", fontsize=10.5, fontweight="bold", color="#0f172a", pad=8)
-
-    # ضبط حدود المحور العمودي لمنع تشوه الرسم بسبب أي قيم شاذة
-    valid_lows = df["low"][df["low"] > 0]
-    y_min = min(valid_lows.min(), plan["sl3"]) if not valid_lows.empty else plan["sl3"]
-    y_max = max(df["high"].max(), plan["price"])
-    pad = (y_max - y_min) * 0.08 if y_max > y_min else plan["price"] * 0.05
-    ax.set_ylim(max(0, y_min - pad), y_max + pad)
 
     buf = io.BytesIO()
     plt.tight_layout()
@@ -662,7 +670,6 @@ def send_telegram_analysis(chat_id: str, raw_symbol: str):
     live_price, session_tag, session_short = get_true_live_price(info, df_5m, meta_5m, df_daily, meta_daily)
     summary = build_summary_report(df_daily, df_1h, live_price, meta_daily)
 
-    # 1️⃣ إرسال الرسالة الأولى (التحليل الفني المختصر بنفس الصيغة المطلوبة)
     cur = esc_html(info["currency"])
     rsi_status = "تشبع شرائي 🔥" if summary["rsi"] >= 70 else ("تشبع بيعي 🧊" if summary["rsi"] <= 30 else "متوازن ⚖️")
     macd_status = "إيجابي صاعد 🟢" if summary["macd_bull"] else "سلبي هابط 🔴"
@@ -715,12 +722,12 @@ def send_telegram_analysis(chat_id: str, raw_symbol: str):
         "disable_web_page_preview": True
     }, timeout=15)
 
-    # 2️⃣ إرسال الشارتات الأربعة مباشرة بعدها
+    # تمرير major_low للأسبوعي فقط لمنع الفراغ الأبيض في اليومي والساعتين
     major_low = summary["major_low"]
-    plan_d = analyze_timeframe(df_daily, live_price, max_candles=130, major_low=major_low)
-    plan_2h = analyze_timeframe(df_2h if df_2h is not None else df_daily, live_price, max_candles=120, major_low=major_low)
-    plan_w = analyze_timeframe(df_weekly if df_weekly is not None else df_daily, live_price, max_candles=104, major_low=major_low)
-    plan_15m = analyze_timeframe(df_15m if df_15m is not None else df_5m, live_price, max_candles=110)
+    plan_d = analyze_timeframe(df_daily, live_price, max_candles=130, min_supplies=3)
+    plan_2h = analyze_timeframe(df_2h if df_2h is not None else df_daily, live_price, max_candles=120, min_supplies=3)
+    plan_w = analyze_timeframe(df_weekly if df_weekly is not None else df_daily, live_price, max_candles=104, major_low=major_low, min_supplies=3)
+    plan_15m = analyze_timeframe(df_15m if df_15m is not None else df_5m, live_price, max_candles=110, min_supplies=3)
 
     sym_esc = esc_html(info['display'])
     charts_to_send = [
