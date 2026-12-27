@@ -492,8 +492,8 @@ def analyze_timeframe(df_in: pd.DataFrame, live_price: float, max_candles: int =
     valid_lows = df["low"][df["low"] > 0]
     y_range_est = max(float(df["high"].max()) - float(valid_lows.min()), live_price * 0.05) if not valid_lows.empty else live_price * 0.10
 
-    zone_half_h = atr * 0.20                                # سُمك المنطقة
-    min_gap = max(atr * 0.55, y_range_est * 0.035)          # تباعد واضح يمنع رسم منطقتين فوق بعضهما
+    zone_half_h = atr * 0.20
+    min_gap = max(atr * 0.55, y_range_est * 0.035)
 
     # 1) استخراج جميع القمم والقيعان الحقيقية (رئيسية + فرعية) لتفعيل تبادل الأدوار
     all_pivots = []
@@ -578,7 +578,7 @@ def analyze_timeframe(df_in: pd.DataFrame, live_price: float, max_candles: int =
     }
 
 def render_classic_chart(info: dict, plan: dict, chart_title: str, date_fmt: str, session_label: str):
-    """رسم الشارت النظيف مع مانع تراكب يحافظ على الترتيب السعري الحقيقي 100%."""
+    """رسم الشارت الاحترافي: السعر الحي ثابت في مكانه الحقيقي 100% مع فصل التسميات للأعلى والأسفل بدون تراكب."""
     df = plan["df"].reset_index(drop=True)
     n = len(df)
 
@@ -632,25 +632,35 @@ def render_classic_chart(info: dict, plan: dict, chart_title: str, date_fmt: str
     ax.axhline(plan["price"], color="#0284c7", linestyle=":", linewidth=1.0, alpha=0.85, zorder=5)
     labels.append((plan["price"], f"{fmt_price(plan['price'])} ◄", "#0369a1", 7.4, True))
 
-    # --- ترتيب وتباعد يحافظ على الترتيب السعري الحقيقي 100% ---
-    labels.sort(key=lambda x: x[0])  # من الأدنى سعرياً إلى الأعلى دائماً
-    min_label_gap = (y_hi - y_lo) * 0.040
-    y_positions = [item[0] for item in labels]
+    # --- تثبيت السعر الحي في مكانه الحقيقي 100% وفصل ما فوقه وما تحته ---
+    live_item = [x for x in labels if x[4]][0]
+    live_y = live_item[0]
 
-    # تمرير من الأسفل للأعلى لمنع التداخل
-    for i in range(1, len(y_positions)):
-        if y_positions[i] - y_positions[i - 1] < min_label_gap:
-            y_positions[i] = y_positions[i - 1] + min_label_gap
+    min_label_gap = (y_hi - y_lo) * 0.032
 
-    # تمرير من الأعلى للأسفل إذا تجاوز آخر رقم الحد العلوي
-    if y_positions and y_positions[-1] > y_hi:
-        y_positions[-1] = y_hi
-        for i in range(len(y_positions) - 2, -1, -1):
-            if y_positions[i + 1] - y_positions[i] < min_label_gap:
-                y_positions[i] = y_positions[i + 1] - min_label_gap
+    above = sorted([x for x in labels if (not x[4]) and x[0] >= live_y], key=lambda x: x[0])
+    below = sorted([x for x in labels if (not x[4]) and x[0] < live_y], key=lambda x: x[0], reverse=True)
 
-    # رسم النصوص بعد ضمان الترتيب السليم وعدم التداخل
-    for (y_real, txt, col, fsz, is_live), y_draw in zip(labels, y_positions):
+    final_to_draw = [(live_item, live_y)]  # السعر الحي ثابت في إحداثياته الحقيقية تماماً
+
+    # التسميات التي فوق السعر الحي: تدفع للأعلى فقط بعيداً عن السعر الحي
+    prev_y = live_y
+    for item in above:
+        y_draw = max(item[0], prev_y + min_label_gap)
+        if y_draw <= y_hi:
+            final_to_draw.append((item, y_draw))
+            prev_y = y_draw
+
+    # التسميات التي تحت السعر الحي: تدفع للأسفل فقط بعيداً عن السعر الحي
+    prev_y = live_y
+    for item in below:
+        y_draw = min(item[0], prev_y - min_label_gap)
+        if y_draw >= y_lo:
+            final_to_draw.append((item, y_draw))
+            prev_y = y_draw
+
+    # رسم النصوص بعد ضمان ثبات السعر الحي وعدم التداخل
+    for (y_real, txt, col, fsz, is_live), y_draw in final_to_draw:
         if is_live:
             ax.text(
                 n + 0.8, y_draw, txt, color=col, fontsize=fsz,
@@ -670,7 +680,6 @@ def render_classic_chart(info: dict, plan: dict, chart_title: str, date_fmt: str
     ]
     ax.legend(handles=legend_elements, loc="upper left", frameon=True, facecolor="#ffffff", edgecolor="#cbd5e1", fontsize=8.5)
 
-    # توسيع الهامش الأيمن لإظهار (SL1) و (SL2) كاملة بدون قص
     ax.set_xlim(-1, n + 10.5)
     ax.set_ylim(y_lo, y_hi)
 
