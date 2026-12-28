@@ -19,6 +19,7 @@ TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 ALLOWED_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 FINNHUB_API_KEY = os.environ.get("FINNHUB_API_KEY", "").strip()
 TWELVE_API_KEY = os.environ.get("TWELVE_API_KEY", "").strip()
+MASSIVE_API_KEY = os.environ.get("MASSIVE_API_KEY", "").strip()
 
 TG_API = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}"
 
@@ -92,6 +93,57 @@ def fmt_price(v):
 
 def esc_html(text: str):
     return str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+def fetch_massive_extras(symbol: str):
+    """جلب أحدث تقسيم (Split) وبيانات البيع على المكشوف (Short Interest) للأسهم الأمريكية من Massive.com."""
+    if not MASSIVE_API_KEY:
+        return None, None
+
+    split_text = None
+    short_text = None
+    sym = urllib.parse.quote(symbol.upper())
+
+    # 1) أحدث تقسيم للسهم (Splits / Reverse Splits)
+    try:
+        sp_url = (f"https://api.massive.com/v3/reference/splits"
+                  f"?ticker={sym}&order=desc&limit=1&apiKey={MASSIVE_API_KEY}")
+        r = HTTP.get(sp_url, timeout=6)
+        if r.status_code == 200:
+            items = r.json().get("results", [])
+            if items:
+                it = items[0]
+                ex_date = it.get("execution_date", "")
+                s_from = it.get("split_from")
+                s_to = it.get("split_to")
+                if s_from and s_to:
+                    kind = "تقسيم عكسي" if float(s_from) > float(s_to) else "تجزئة أسهم"
+                    split_text = f"{kind} ({s_from}:{s_to}) بتاريخ {ex_date}"
+    except Exception:
+        pass
+
+    # 2) بيانات البيع على المكشوف (Short Interest - FINRA)
+    try:
+        sh_url = (f"https://api.massive.com/stocks/v1/short-interest"
+                  f"?ticker={sym}&order=desc&limit=1&apiKey={MASSIVE_API_KEY}")
+        r = HTTP.get(sh_url, timeout=6)
+        if r.status_code == 200:
+            items = r.json().get("results", [])
+            if items:
+                it = items[0]
+                si = it.get("short_interest")
+                dtc = it.get("days_to_cover")
+                s_date = it.get("settlement_date", "")
+                parts = []
+                if si is not None:
+                    parts.append(f"{int(si):,} سهم")
+                if dtc is not None:
+                    parts.append(f"تغطية: {float(dtc):.1f} يوم")
+                if parts:
+                    short_text = " | ".join(parts) + (f" ({s_date})" if s_date else "")
+    except Exception:
+        pass
+
+    return split_text, short_text
 
 def fetch_company_profile_and_news(info: dict, full_name: str = ""):
     """جلب النشاط والقطاع وأحدث خبر حقيقي يخص الشركة نفسها خلال آخر 72 ساعة."""
@@ -747,6 +799,15 @@ def send_telegram_analysis(chat_id: str, raw_symbol: str):
         return
 
     industry, sector, news_text = fetch_company_profile_and_news(info, full_name)
+
+    massive_block = ""
+    if info["market"] == "US" and MASSIVE_API_KEY:
+        split_txt, short_txt = fetch_massive_extras(info["display"])
+        if short_txt:
+            massive_block += f"🩳 <b>Short Interest:</b> {esc_html(short_txt)}\n"
+        if split_txt:
+            massive_block += f"✂️ <b>آخر تقسيم:</b> {esc_html(split_txt)}\n"
+
     # جلب 5 سنوات للأسبوعي لاستخراج القيعان التاريخية الأعمق (مثل SL4..SL6) مع عرض آخر سنتين فقط
     df_weekly, _, _ = fetch_yahoo_candles(info["yahoo"], interval="1wk", rng="5y")
     df_1h, _, _ = fetch_yahoo_candles(info["yahoo"], interval="1h", rng="2mo")
@@ -781,6 +842,7 @@ def send_telegram_analysis(chat_id: str, raw_symbol: str):
         f"━━━━━━━━━━━━━━━━━━\n"
         f"🏭 <b>النشاط:</b> {esc_html(industry)} | <b>القطاع:</b> {esc_html(sector)}\n"
         f"📰 <b>خبر اليوم:</b> {news_text}\n"
+        f"{massive_block}"
         f"━━━━━━━━━━━━━━━━━━\n"
         f"💵 <b>السعر الحالي [{esc_html(session_tag)}]:</b> <code>{fmt_price(live_price)} {cur}</code>\n"
         f"📐 <b>الحالة الفنية:</b> {esc_html(summary['pattern'])}\n"
