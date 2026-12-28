@@ -496,8 +496,8 @@ def build_summary_report(df_daily: pd.DataFrame, df_hourly: pd.DataFrame, live_p
         entry_advice = f"⚠️ السعر بعيد عن الدعم ({dist_to_sup1_pct:.1f}%) — يفضل انتظار التراجع قرب {fmt_price(sup1)}"
 
     delta = df["close"].diff()
-    gain = delta.clip(lower=0).rolling(14).mean()
-    loss = (-delta.clip(upper=0)).rolling(14).mean()
+    gain = delta.clip(lower=0).ewm(alpha=1/14, min_periods=14, adjust=False).mean()
+    loss = (-delta.clip(upper=0)).ewm(alpha=1/14, min_periods=14, adjust=False).mean()
     rs = gain / loss.replace(0, np.nan)
     rsi = float((100 - (100 / (1 + rs))).iloc[-1]) if len(df) >= 15 else 50.0
     if pd.isna(rsi):
@@ -524,12 +524,40 @@ def build_summary_report(df_daily: pd.DataFrame, df_hourly: pd.DataFrame, live_p
     }
 
 def analyze_timeframe(df_in: pd.DataFrame, live_price: float, max_candles: int = 130, major_low: float = None, min_supplies: int = 3, use_historical_sl: bool = False):
-    """استخراج احترافي لمناطق العرض والطلب لكل الفواصل بتفعيل تبادل الأدوار (S/R Flip) ووقف خسارة حقيقي تحت كل دعم."""
+    """استخراج احترافي لمناطق العرض والطلب + خط الاتجاه الهابط التلقائي + مؤشر RSI (14)."""
     df = df_in.tail(max_candles).copy().reset_index(drop=True)
     df.iloc[-1, df.columns.get_loc("close")] = live_price
     df.iloc[-1, df.columns.get_loc("high")] = max(df["high"].iloc[-1], live_price)
     last_low = float(df["low"].iloc[-1])
     df.iloc[-1, df.columns.get_loc("low")] = min(last_low, live_price) if last_low > 0 else live_price
+
+    # حساب مؤشر RSI (14) باستخدام Wilder's Smoothing المطابق لـ TradingView
+    delta = df["close"].diff()
+    gain = delta.clip(lower=0).ewm(alpha=1/14, min_periods=14, adjust=False).mean()
+    loss = (-delta.clip(upper=0)).ewm(alpha=1/14, min_periods=14, adjust=False).mean()
+    rs = gain / loss.replace(0, np.nan)
+    df["rsi"] = (100 - (100 / (1 + rs))).fillna(50.0)
+
+    # حساب خط الاتجاه الهابط التلقائي (Descending Trendline)
+    trendline = None
+    if len(df) >= 12:
+        highs = df["high"].values
+        idx1 = int(np.argmax(highs))
+        p1_val = float(highs[idx1])
+        search_end = int(len(df) * 0.90)
+        if idx1 + 4 < search_end:
+            slopes = [
+                (float(highs[j]) - p1_val) / (j - idx1)
+                for j in range(idx1 + 3, search_end)
+            ]
+            # نختار أقل ميل سالب حدةً (الأقرب ليكون خط مقاومة مائل للسعر)
+            neg_indices = [k for k, s in enumerate(slopes) if s < 0]
+            if neg_indices:
+                best_k = max(neg_indices, key=lambda k: slopes[k])
+                slope = slopes[best_k]
+                end_idx = len(df) - 1
+                end_val = p1_val + slope * (end_idx - idx1)
+                trendline = (idx1, p1_val, end_idx, end_val)
 
     # استخدام ATR فقط لحساب سُمك المنطقة والتباعد الأدنى بين المستويات
     tr = pd.concat([
@@ -574,14 +602,10 @@ def analyze_timeframe(df_in: pd.DataFrame, live_price: float, max_candles: int =
     if major_low and major_low > 0:
         all_pivots.append((major_low, major_low, major_low + zone_half_h, 3))
 
-    # 2) حساب قوة كل مستوى بناءً على عدد مرات اختبار السعر لنفس النطاق
     def score_level(z_bot, z_top, base_weight):
         touches = ((df["low"] <= z_top) & (df["high"] >= z_bot)).sum()
         return base_weight + min(int(touches), 6) * 0.35
 
-    # 3) تصنيف بتبادل الأدوار:
-    # تحت السعر = Demand (قاع سابق أو قمة مخترقة)
-    # فوق السعر = Supply (قمة سابقة أو قاع مكسور)
     cand_demands = []
     cand_supplies = []
 
@@ -605,7 +629,6 @@ def analyze_timeframe(df_in: pd.DataFrame, live_price: float, max_candles: int =
     demands = select_clean_zones(cand_demands, max_zones=8, sort_asc=False)
     supplies = select_clean_zones(cand_supplies, max_zones=10, sort_asc=True)
 
-    # حماية أخيرة فقط في حال عدم وجود أي قيعان/قمم تاريخية
     if not demands:
         d1 = max(live_price - atr * 0.8, 0.0001)
         demands.append((d1, d1 + zone_half_h))
@@ -617,10 +640,8 @@ def analyze_timeframe(df_in: pd.DataFrame, live_price: float, max_candles: int =
             next_top = last_top + step_sup
             supplies.append((max(next_top - zone_half_h, live_price * 1.002), next_top))
 
-    # وقف خسارة حقيقي: SL1..SL6 أسفل مناطق الدعم الحقيقية
     sl_anchors = [d_bot for d_bot, _ in demands]
 
-    # في الفاصل الأسبوعي فقط: دمج القيعان التاريخية الأعمق من كامل بيانات الـ 5 سنوات
     if use_historical_sl and len(sl_anchors) < 6:
         historical_lows = []
         full_n = len(df_in)
@@ -643,7 +664,6 @@ def analyze_timeframe(df_in: pd.DataFrame, live_price: float, max_candles: int =
 
     stop_losses = [(calc_real_sl(anc), f"SL{idx}") for idx, anc in enumerate(sl_anchors[:6], start=1)]
 
-    # الإبقاء على sl1..sl3 للتوافق مع بقية الكود
     sl1 = stop_losses[0][0]
     sl2 = stop_losses[1][0] if len(stop_losses) >= 2 else sl1
     sl3 = stop_losses[2][0] if len(stop_losses) >= 3 else sl2
@@ -652,11 +672,12 @@ def analyze_timeframe(df_in: pd.DataFrame, live_price: float, max_candles: int =
         "df": df, "price": live_price, "atr": atr,
         "demands": demands, "supplies": supplies,
         "stop_losses": stop_losses,
+        "trendline": trendline,
         "sl1": sl1, "sl2": sl2, "sl3": sl3
     }
 
 def render_classic_chart(info: dict, plan: dict, chart_title: str, date_fmt: str, session_label: str):
-    """رسم الشارت الاحترافي: السعر الحي ثابت في مكانه الحقيقي 100% مع رسم وقف حقيقي أسفل كل دعم."""
+    """رسم الشارت الاحترافي مع خط الاتجاه الهابط ومؤشر RSI (14) في لوحة سفلية."""
     df = plan["df"].reset_index(drop=True)
     n = len(df)
 
@@ -675,11 +696,15 @@ def render_classic_chart(info: dict, plan: dict, chart_title: str, date_fmt: str
     y_lo = max(0.0, y_min - pad)
     y_hi = y_max + pad
 
-    fig, ax = plt.subplots(figsize=(10.5, 5.4), dpi=150)
+    fig, (ax, ax_rsi) = plt.subplots(
+        2, 1, figsize=(10.5, 6.4), dpi=150, sharex=True,
+        gridspec_kw={"height_ratios": [3.5, 1], "hspace": 0.06}
+    )
     fig.patch.set_facecolor("#ffffff")
     ax.set_facecolor("#ffffff")
+    ax_rsi.set_facecolor("#f8fafc")
 
-    labels = []  # (y_real, text, color, fontsize, is_live)
+    labels = []
 
     for z_bot, z_top in plan["demands"]:
         ax.axhspan(z_bot, z_top, color="#86efac", alpha=0.45, zorder=1)
@@ -700,6 +725,7 @@ def render_classic_chart(info: dict, plan: dict, chart_title: str, date_fmt: str
         if y_lo <= sl_val <= y_hi:
             labels.append((sl_val, f"{fmt_price(sl_val)} ({sl_name})", "#4d7c0f", 6.8, False))
 
+    # رسم الشموع
     for i, row in df.iterrows():
         is_up = row["close"] >= row["open"]
         c_color = "#22c55e" if is_up else "#ef4444"
@@ -708,10 +734,14 @@ def render_classic_chart(info: dict, plan: dict, chart_title: str, date_fmt: str
         body_h = max(abs(row["close"] - row["open"]), plan["atr"] * 0.025)
         ax.bar(i, body_h, bottom=body_bot, width=0.58, color=c_color, edgecolor=c_color, zorder=4)
 
+    # رسم خط الاتجاه الهابط (Trendline)
+    if plan.get("trendline"):
+        x1, y1, x2, y2 = plan["trendline"]
+        ax.plot([x1, x2], [y1, y2], color="#0f172a", linestyle="-", linewidth=1.5, alpha=0.9, zorder=5)
+
     ax.axhline(plan["price"], color="#0284c7", linestyle=":", linewidth=1.0, alpha=0.85, zorder=5)
     labels.append((plan["price"], f"{fmt_price(plan['price'])} ◄", "#0369a1", 7.4, True))
 
-    # --- تثبيت السعر الحي في مكانه الحقيقي 100% وفصل ما فوقه وما تحته ---
     live_item = [x for x in labels if x[4]][0]
     live_y = live_item[0]
 
@@ -720,9 +750,8 @@ def render_classic_chart(info: dict, plan: dict, chart_title: str, date_fmt: str
     above = sorted([x for x in labels if (not x[4]) and x[0] >= live_y], key=lambda x: x[0])
     below = sorted([x for x in labels if (not x[4]) and x[0] < live_y], key=lambda x: x[0], reverse=True)
 
-    final_to_draw = [(live_item, live_y)]  # السعر الحي ثابت في إحداثياته الحقيقية تماماً
+    final_to_draw = [(live_item, live_y)]
 
-    # التسميات التي فوق السعر الحي: تدفع للأعلى فقط بعيداً عن السعر الحي
     prev_y = live_y
     for item in above:
         y_draw = max(item[0], prev_y + min_label_gap)
@@ -730,7 +759,6 @@ def render_classic_chart(info: dict, plan: dict, chart_title: str, date_fmt: str
             final_to_draw.append((item, y_draw))
             prev_y = y_draw
 
-    # التسميات التي تحت السعر الحي: تدفع للأسفل فقط بعيداً عن السعر الحي
     prev_y = live_y
     for item in below:
         y_draw = min(item[0], prev_y - min_label_gap)
@@ -738,7 +766,6 @@ def render_classic_chart(info: dict, plan: dict, chart_title: str, date_fmt: str
             final_to_draw.append((item, y_draw))
             prev_y = y_draw
 
-    # رسم النصوص بعد ضمان ثبات السعر الحي وعدم التداخل
     for (y_real, txt, col, fsz, is_live), y_draw in final_to_draw:
         if is_live:
             ax.text(
@@ -756,15 +783,12 @@ def render_classic_chart(info: dict, plan: dict, chart_title: str, date_fmt: str
         Patch(facecolor="#86efac", edgecolor="none", alpha=0.7, label="Demand"),
         Patch(facecolor="#fca5a5", edgecolor="none", alpha=0.7, label="Supply"),
         Line2D([0], [0], color="#84cc16", linestyle="--", linewidth=1.1, label="Stop Loss"),
+        Line2D([0], [0], color="#0f172a", linestyle="-", linewidth=1.4, label="Trendline"),
     ]
-    ax.legend(handles=legend_elements, loc="upper left", frameon=True, facecolor="#ffffff", edgecolor="#cbd5e1", fontsize=8.5)
+    ax.legend(handles=legend_elements, loc="upper left", frameon=True, facecolor="#ffffff", edgecolor="#cbd5e1", fontsize=8.0)
 
     ax.set_xlim(-1, n + 10.5)
     ax.set_ylim(y_lo, y_hi)
-
-    tick_indices = np.linspace(0, n - 1, min(7, n), dtype=int)
-    ax.set_xticks(tick_indices)
-    ax.set_xticklabels([df["time"].iloc[idx].strftime(date_fmt) for idx in tick_indices], fontsize=8, color="#334155")
     ax.tick_params(axis="y", labelsize=8.5, colors="#334155")
     ax.grid(color="#e2e8f0", linestyle="-", linewidth=0.5, zorder=0)
 
@@ -774,8 +798,32 @@ def render_classic_chart(info: dict, plan: dict, chart_title: str, date_fmt: str
 
     ax.set_title(f"{info['display']} - {chart_title} | {session_label}: {fmt_price(plan['price'])}", fontsize=10.5, fontweight="bold", color="#0f172a", pad=8)
 
+    # رسم لوحة مؤشر RSI (14)
+    rsi_vals = df["rsi"].values
+    last_rsi = float(rsi_vals[-1]) if len(rsi_vals) > 0 else 50.0
+    ax_rsi.plot(range(n), rsi_vals, color="#2563eb", linewidth=1.3, zorder=3)
+    ax_rsi.axhline(70, color="#ef4444", linestyle="--", linewidth=0.7, alpha=0.7)
+    ax_rsi.axhline(30, color="#22c55e", linestyle="--", linewidth=0.7, alpha=0.7)
+    ax_rsi.fill_between(range(n), 30, 70, color="#e2e8f0", alpha=0.35, zorder=1)
+    ax_rsi.set_ylim(0, 100)
+    ax_rsi.set_yticks([30, 50, 70])
+    ax_rsi.tick_params(axis="y", labelsize=7.5, colors="#334155")
+    ax_rsi.grid(color="#e2e8f0", linestyle="-", linewidth=0.4, zorder=0)
+    ax_rsi.text(
+        n + 0.8, last_rsi, f"RSI: {last_rsi:.1f}", color="#1d4ed8",
+        fontsize=7.2, va="center", ha="left", fontweight="bold", clip_on=False
+    )
+
+    for spine in ax_rsi.spines.values():
+        spine.set_color("#64748b")
+        spine.set_linewidth(0.8)
+
+    tick_indices = np.linspace(0, n - 1, min(7, n), dtype=int)
+    ax_rsi.set_xticks(tick_indices)
+    ax_rsi.set_xticklabels([df["time"].iloc[idx].strftime(date_fmt) for idx in tick_indices], fontsize=8, color="#334155")
+
     buf = io.BytesIO()
-    plt.tight_layout()
+    plt.subplots_adjust(left=0.07, right=0.88, top=0.93, bottom=0.07, hspace=0.06)
     plt.savefig(buf, format="png", facecolor="#ffffff")
     plt.close(fig)
     buf.seek(0)
@@ -808,7 +856,6 @@ def send_telegram_analysis(chat_id: str, raw_symbol: str):
         if split_txt:
             massive_block += f"✂️ <b>آخر تقسيم:</b> {esc_html(split_txt)}\n"
 
-    # جلب 5 سنوات للأسبوعي لاستخراج القيعان التاريخية الأعمق (مثل SL4..SL6) مع عرض آخر سنتين فقط
     df_weekly, _, _ = fetch_yahoo_candles(info["yahoo"], interval="1wk", rng="5y")
     df_1h, _, _ = fetch_yahoo_candles(info["yahoo"], interval="1h", rng="2mo")
     df_2h = resample_to_2h(df_1h)
