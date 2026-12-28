@@ -134,6 +134,7 @@ jobs:
           CHAT_ID: ${{ secrets.CHAT_ID }}
           FINNHUB_API_KEY: ${{ secrets.FINNHUB_API_KEY }}
           TWELVE_API_KEY: ${{ secrets.TWELVE_API_KEY }}
+          MASSIVE_API_KEY: ${{ secrets.MASSIVE_API_KEY }}
           RUN_MINUTES: ${{ inputs.run_bot_minutes || '340' }}
         run: |
           if [ -z "$BOT_TOKEN" ]; then
