@@ -19,10 +19,11 @@ permissions:
   contents: read
   pages: write
   id-token: write
+  actions: write
 
 concurrency:
   group: pages
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   deploy:
@@ -144,3 +145,11 @@ jobs:
           MINS=${RUN_MINUTES:-340}
           echo "Starting 24/7 Resilient Bot for ${MINS} minutes..."
           timeout "${MINS}m" python -u bot.py || true
+
+      - name: Auto-Restart Bot (Self-Trigger)
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "Triggering next bot cycle immediately..."
+          gh workflow run "pages" --ref main -f run_bot_minutes="340"
